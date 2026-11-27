@@ -162,3 +162,30 @@ Press **F10** → **Settings** → **Safety**, then set **Human approval timeout
 With a positive timeout configured, the TUI timer starts when the approval dialog is shown and the call is ready for a human decision. Waiting behind another approval dialog and preparing its content (including file diffs) do not use up the timeout. In ACP, timing starts when the server sends the human approval request. If no response arrives before the timeout, iCode rejects that tool call.
 
 Without a timeout, a request waits until you approve or decline it, it is cancelled, or the session closes. Stopping the ACP server also ends any approval that is still waiting.
+
+## Personalized approval baselines
+
+The main agent checks active baselines after native fast paths and remembered grants, before requesting a model or human decision. Each user-owned rule matches the physical working directory, workspace identity, operation and full relative file path. A selector can name one file or direct children such as `docs/*.md`. The initial store is empty.
+
+Extract preferences using a saved session ID and a configured iCode model profile ID:
+
+```sh
+icode approval baseline learn --session SESSION_ID --model MODEL_PROFILE_ID --anchors both
+icode approval baseline list
+icode approval baseline activate RULE_ID
+icode approval baseline revoke RULE_ID
+```
+
+Choose `query` for preference-bearing user instructions, `call` for approved calls, or `both` to combine them. Overlapping anchors in one turn and workspace share a slice. Learning sends the selected user text, actions, paths and decision sources to the chosen model. Rejections, changed arguments and follow-up corrections supply counterexamples. Older sessions with missing historical state or decision provenance provide limited candidate evidence. A baseline match never reinforces its own rule. Inspect the selector, regex, operation and evidence IDs with list before activating a candidate.
+
+The learner compiles a restricted selector into a regex. A verified explicit preference such as “Always allow overwrite of docs/*.md in this project” can activate a rule for newly captured actions. Other inferred preferences remain candidates. Revoked rules stay revoked when learned again. Entries live in `approval-baselines.json` in the user configuration directory.
+
+Version one recognizes built-in write_file creation or overwrite, edit_file edits, and single literal heredoc redirects in POSIX Bash:
+
+```bash
+cat <<'END' > docs/guide.md
+literal text
+END
+```
+
+An approved literal uses a descriptor-bound file write after the shell tool's filter. Static relative paths and `>>` appends are supported. Command chains, dynamic targets, symlink destinations, missing parent directories and explicit shell working directories go through ordinary approval.

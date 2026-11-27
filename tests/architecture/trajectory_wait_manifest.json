@@ -4270,6 +4270,11 @@
         ["awaitable", "await self._bus.publish(ApprovalReviewed(request_id=request_id, approved=verdict.approved, reason=verdict.reason, triggered=verdict.triggered, failure_reason=verdict.failure_reason, session_id=self._session_id))", "unresolved"]
       ]
     },
+    "chrys.service.approval.baseline_learning": {
+      "learn": [
+        ["awaitable", "await extract(json.dumps(payload, ensure_ascii=False))", "unresolved"]
+      ]
+    },
     "chrys.service.approval.correlation": {
       "OneShotCorrelation.__aenter__": [
         ["awaitable", "await self._bus.subscribe(self._event_type, self._on_event)", "unresolved"]
@@ -5713,6 +5718,7 @@
         ["wrapper", "await self._bound_result('\\n'.join(parts), budget, captures)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._bound_result"]
       ],
       "ShellTools._run": [
+        ["thread_pool", "await asyncio.to_thread(write_authorized_literal, literal, command, cwd)", "unresolved"],
         ["wrapper", "await self._execute_pipe(command, shell, cwd, timeout, reason)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._execute_pipe"],
         ["wrapper", "await self._execute_pty(command, shell, cwd, timeout, reason)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._execute_pty"],
         ["wrapper", "await self._bound_result('\\n'.join(parts), budget, captures)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._bound_result"],

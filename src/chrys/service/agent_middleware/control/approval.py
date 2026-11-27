@@ -398,15 +398,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                 and _is_workspace_git_path(file_path, self._workspace_roots, base_cwd=self._workspace_cwd)
                 and not target_may_access_sensitive_data(file_path)
             ):
-                self._decisions.append(
-                    _decision(
-                        request_id="",
-                        tool_name=tool_name,
-                        status="auto_approved",
-                        call_id=call_id,
-                        tool_order=tool_order,
-                    )
+                decision = _decision(
+                    request_id="", tool_name=tool_name, status="auto_approved", call_id=call_id, tool_order=tool_order
                 )
+                if self._reuse is not None and (action := self._reuse.action(context)) is not None:
+                    decision["baseline_action"] = json.dumps(self._reuse.observation(action))
+                self._decisions.append(decision)
                 await call_next()
                 return
 
@@ -475,15 +472,19 @@ class ApprovalMiddleware(FunctionMiddleware):
         if binding is not None:
             sensitive = sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write
             reuse = await asyncio.to_thread(binding.prepare, context, reusable=not sensitive)
-            if reuse.grant_ids:
+            if reuse.grant_ids or reuse.baseline_ids:
                 decision = _decision(
                     request_id="",
                     tool_name=tool_name,
-                    status="reuse_approved",
+                    status="baseline_approved" if reuse.baseline_ids else "reuse_approved",
                     call_id=call_id,
                     tool_order=tool_order,
                 )
-                decision["grant_ids"] = json.dumps(reuse.grant_ids)
+                if reuse.baseline_ids:
+                    decision["baseline_ids"] = json.dumps(reuse.baseline_ids)
+                    decision["baseline_action"] = json.dumps(reuse.observation)
+                else:
+                    decision["grant_ids"] = json.dumps(reuse.grant_ids)
                 self._decisions.append(decision)
                 with approved_targets(reuse.targets):
                     await call_next()
@@ -497,6 +498,8 @@ class ApprovalMiddleware(FunctionMiddleware):
             call_id=call_id,
             tool_order=tool_order,
         )
+        if reuse is not None and reuse.observation is not None:
+            decision["baseline_action"] = json.dumps(reuse.observation)
         # Keep this dict in _decisions and mutate it after the approval
         # response so list order stays tied to invocation order, not response
         # arrival order.
@@ -628,6 +631,8 @@ class ApprovalMiddleware(FunctionMiddleware):
             modified_args = response.modified_args
             status = "user_approved" if approved else "user_rejected"
             decision["status"] = status
+            if modified_args:
+                decision["arguments_modified"] = "true"
             if reason:
                 decision["reason"] = reason
             else:
