@@ -11,11 +11,15 @@ import os
 import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from chrys.foundation.models.workspace import same_directory
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes, secure_open_owner_only_binary
 from chrys.foundation.util.lock import FileLock
 from chrys.service.approval.actions import OPERATIONS
+
+if TYPE_CHECKING:
+    from chrys.foundation.models.workspace import Workspace
 
 BASELINES_FILE = "approval-baselines.json"
 MAX_RULES = 1000
@@ -125,6 +129,7 @@ class BaselineStore:
         *,
         revoke: str | None = None,
         activate: str | None = None,
+        bind_workspace: Workspace | None = None,
         conflicts: tuple[tuple[str, str, str, str], ...] = (),
     ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,7 +141,33 @@ class BaselineStore:
             if selected is not None:
                 if selected not in rules:
                     raise ValueError("Unknown baseline ID")
-                rules[selected] = replace(rules[selected], state="active" if activate else "revoked")
+                rule = rules[selected]
+                if bind_workspace is not None:
+                    if (
+                        not activate
+                        or not bind_workspace.id
+                        or (rule.workspace and rule.workspace != bind_workspace.id)
+                    ):
+                        raise ValueError("Rule is already scoped to a different workspace")
+                    if not same_directory(rule.root, bind_workspace.primary_cwd, realpath_fallback=True):
+                        raise ValueError("Workspace primary directory does not match this rule")
+                    # Keep a tombstone so relearning cannot revive the unscoped rule.
+                    scoped = replace(
+                        rule, workspace=bind_workspace.id, root=os.path.realpath(bind_workspace.primary_cwd)
+                    )
+                    if scoped.id != rule.id:
+                        rules[rule.id] = replace(rule, state="revoked")
+                        previous = rules.get(scoped.id)
+                        if previous and previous.state == "revoked":
+                            raise ValueError(
+                                f"Target rule was revoked. Inspect {previous.id} before activating it directly"
+                            )
+                        if previous:
+                            scoped = replace(
+                                scoped, evidence=tuple(dict.fromkeys((*previous.evidence, *scoped.evidence)))[-64:]
+                            )
+                        rule = scoped
+                rules[rule.id] = replace(rule, state="active" if activate else "revoked")
             for rule in additions:
                 if any(
                     root == rule.root and workspace == rule.workspace and rule.matches(operation, path)

@@ -11,10 +11,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from chrys.app.cli import approval_baselines
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
+from chrys.foundation.platform import get_platform
 from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.actions import parse_action, parse_literal
@@ -25,6 +27,7 @@ from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.profiles.agents.schema import ApprovalConfig
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.builtins.shell import ShellTools
+from chrys.service.workspaces.registry import WorkspaceRegistry
 
 
 def test_matching_scope_corruption_and_revocation(tmp_path):
@@ -128,13 +131,11 @@ def test_parse_scope_and_operation(tmp_path):
 
 @pytest.mark.parametrize("anchors", ["both", "query", "call"])
 async def test_learn_one_slice_and_replay(tmp_path, anchors):
-    item = Example(
-        "s:1", 1, "以后允许直接覆盖 docs/*.md", str(tmp_path), "", "file.overwrite", "docs/a.md", "user", True
-    )
+    item = Example("s:1", 1, "以后允许直接覆盖 docs/*.md", str(tmp_path), "", "file.overwrite", "docs/a.md", "user")
     answer = [{"call": item.id, "selector": "docs/*.md", "duration": "ongoing", "quote": item.query}]
     llm = AsyncMock(return_value=json.dumps(answer))
     rules = await learn([item], anchors, llm)
-    assert len(rules) == 1 and rules[0].state == "active"
+    assert len(rules) == 1 and rules[0].state == "candidate"
     llm.assert_awaited_once()
     rejected = replace(item, id="s:2", source="negative", path="docs/private.md")
     assert not await learn([item, rejected], anchors, llm)
@@ -226,3 +227,132 @@ def test_atomic_create_cannot_replace_a_concurrent_file(tmp_path, monkeypatch):
     ):
         filesystem._atomic_write(str(target), "new content")
     assert target.read_bytes() == b"concurrent content"
+
+
+@pytest.mark.parametrize("source", ["user", "judge", "auto", "approved"])
+async def test_approval_alone_proposes_inert_candidate(tmp_path, source):
+    item = Example("s:1", 1, "", str(tmp_path), "named", "file.edit", "guide.md", source)
+    second = replace(item, id="s:2", turn=2)
+
+    async def extract(payload):
+        call = json.loads(payload)["calls"][0]
+        assert call["decision"] == source
+        return json.dumps({"call": call["id"], "selector": call["path"], "duration": "inferred", "quote": None})
+
+    rules = await learn([item, second], "call", extract)
+    assert len(rules) == 1 and rules[0].evidence == ("s:1", "s:2")
+    store = BaselineStore(tmp_path)
+    store.update(rules)
+    assert not store.matching(item.root, item.workspace, item.operation, item.path)
+    store.update([], activate=rules[0].id)
+    assert store.matching(item.root, item.workspace, item.operation, item.path) == (rules[0].id,)
+    store.update([], revoke=rules[0].id)
+    store.update(rules)
+    assert store.load()[0].state == "revoked"
+
+
+@pytest.mark.parametrize(
+    "shape", ["array", "row", "wrapped", "fence", "empty", "retry", "malformed", "oversized", "invalid-row"]
+)
+async def test_extract_model_formats_and_retry(tmp_path, shape):
+    item = Example("s:1", 1, "update", str(tmp_path), "", "file.edit", "guide.md", "auto")
+    row = {"call": item.id, "selector": item.path, "duration": "inferred"}
+    encoded = json.dumps([row])
+    forms = {
+        "array": encoded,
+        "row": json.dumps(row),
+        "wrapped": json.dumps({"rules": [row]}),
+        "fence": "```JSON\n" + encoded + "\n```",
+        "empty": "[]",
+        "retry": "{",
+        "malformed": "{",
+        "oversized": json.dumps([row] * 41),
+        "invalid-row": '{"x": 42}',
+    }
+    extract = AsyncMock(side_effect=[forms[shape], encoded if shape == "retry" else forms[shape]])
+    if shape in {"malformed", "oversized", "invalid-row"}:
+        with pytest.raises(ValueError, match="after two attempts for s:1"):
+            await learn([item], "both", extract)
+        assert extract.await_count == 2
+    else:
+        rules = await learn([item], "both", extract)
+        assert [rule.state for rule in rules] == ([] if shape == "empty" else ["candidate"])
+        assert extract.await_count == (2 if shape == "retry" else 1)
+    if extract.await_count == 2:
+        first, second = [json.loads(call.args[0]) for call in extract.await_args_list]
+        assert second.pop("format_feedback")
+        assert first == second
+
+
+async def test_legacy_session_membership_learns_and_matches_named_workspace(tmp_path):
+    registry = WorkspaceRegistry(tmp_path / "workspaces.json")
+    workspace = registry.create("Docs", str(tmp_path))
+    other = registry.create("Another workspace", str(tmp_path))
+    session_id = "123456789abc"
+    registry.set_session_workspace(session_id, workspace.id)
+    session = {
+        "meta": {"session_id": session_id, "primary_cwd": str(tmp_path)},
+        "state": {
+            "messages": [
+                {"role": "user", "contents": []},
+                {
+                    "role": "assistant",
+                    "contents": [
+                        {
+                            "type": "function_call",
+                            "name": "edit_file",
+                            "arguments": {"path": str(tmp_path / "guide.md")},
+                            "additional_properties": {"_approval": {"status": "user_approved"}},
+                        }
+                    ],
+                },
+            ]
+        },
+    }
+    archive = tmp_path / "session.json"
+    archive.write_text(json.dumps(session))
+    items = read_examples(tmp_path, selected=session_id, registry=registry.snapshot())
+    assert [(i.path, i.workspace, i.source) for i in items] == [("guide.md", workspace.id, "approved")]
+    llm = AsyncMock(return_value=json.dumps([{"call": items[0].id, "duration": "inferred", "selector": "guide.md"}]))
+    (rule,) = await learn(items, "both", llm)
+    store = BaselineStore(tmp_path)
+    store.update([rule])
+    store.update([], activate=rule.id)
+    assert store.matching(rule.root, workspace.id, "file.edit", "guide.md") == (rule.id,)
+    assert not store.matching(rule.root, other.id, "file.edit", "guide.md")
+    assert not store.matching(rule.root, "", "file.edit", "guide.md")
+    session["meta"]["workspace_id"] = other.id
+    archive.write_text(json.dumps(session))
+    assert read_examples(tmp_path, registry=registry.snapshot())[0].workspace == other.id
+    del session["meta"]["workspace_id"]
+    registry.remove_session_workspace(session_id)
+    archive.write_text(json.dumps(session))
+    assert read_examples(tmp_path, registry=registry.snapshot())[0].workspace == ""
+
+
+def test_cli_rebind_existing_legacy_active_rule(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(approval_baselines, "bootstrap_runtime", lambda **kwargs: None)
+    registry = WorkspaceRegistry()
+    docs = registry.create("Docs", str(tmp_path))
+    another = registry.create("Another", str(tmp_path))
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    registry.create("Unrelated", str(other_root))
+    store = BaselineStore(get_platform().config_dir)
+    legacy = Rule(str(tmp_path), "", "file.edit", "guide.md", path_pattern("guide.md"), "active", ("history",))
+    store.update([legacy])
+    assert approval_baselines.main(["activate", legacy.id, "--workspace", "Unrelated"]) == 1
+    assert "primary directory" in capsys.readouterr().err
+    assert store.load()[0].state == "active"
+    scoped = replace(legacy, workspace=docs.id, state="candidate", evidence=("new-session",))
+    store.update([scoped])
+    assert approval_baselines.main(["activate", legacy.id, "--workspace", "Docs"]) == 0
+    assert store.matching(legacy.root, docs.id, legacy.operation, legacy.selector) == (scoped.id,)
+    assert not store.matching(legacy.root, another.id, legacy.operation, legacy.selector)
+    assert not store.matching(legacy.root, "", legacy.operation, legacy.selector)
+    assert {r.id: r.state for r in store.load()} == {legacy.id: "revoked", scoped.id: "active"}
+    assert set(next(r.evidence for r in store.load() if r.id == scoped.id)) == {"history", "new-session"}
+    assert approval_baselines.main(["activate", legacy.id, "--workspace", docs.id]) == 0
+    assert approval_baselines.main(["revoke", scoped.id]) == 0
+    assert approval_baselines.main(["activate", legacy.id, "--workspace", docs.id]) == 1
+    assert not store.matching(legacy.root, docs.id, legacy.operation, legacy.selector)

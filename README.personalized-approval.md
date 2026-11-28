@@ -39,11 +39,12 @@ END
 
    `--anchors query` 从包含偏好表达的用户指令选片段，`call` 从有审批来源的工具调用选片段。`both` 是默认值，会合并两路选中的同轮证据。提取时会把片段中的用户原话、调用标识、动作、路径和审批来源发送给指定模型，本地代码负责校验证据并生成路径正则。
 
-3. 检查 `list` 输出中的作用域、动作、路径规则、证据 ID 和状态。能从原话及对应调用核实的长期授权（如“以后允许直接覆盖 docs/*.md”）可直接成为 `active`。其他推断先成为 `candidate`。要启用候选，或撤销已有规则，复制规则的 `id` 替换下面的 `RULE_ID`，执行相应命令。
+3. 检查 `list` 输出中的作用域、动作、路径规则、证据 ID 和状态。单次人工批准、判官批准、原生自动放行都可以提出候选。用户明确说“以后允许直接覆盖 docs/*.md”也会先生成 `candidate`。只有手动启用才成为 `active`。要启用候选，或撤销已有规则，复制规则的 `id` 替换下面的 `RULE_ID`，执行相应命令。
 
    | 目的 | 命令 |
    | --- | --- |
    | 启用候选，使其参与之后的审批 | `uv run icode approval baseline activate RULE_ID` |
+   | 将空工作区的历史规则绑定到同一主目录下的命名工作区并启用 | `uv run icode approval baseline activate RULE_ID --workspace "工作区名称"` |
    | 撤销授权，使规则停止匹配 | `uv run icode approval baseline revoke RULE_ID` |
 
 规则保存在当前用户的 iCode 配置目录下的 `approval-baselines.json` 中。已由基线放行的调用不会成为新的正例。分支自带的测试覆盖了两种工具共用一条规则、复合命令回退等行为。

@@ -11,6 +11,7 @@ import sys
 from dataclasses import asdict
 from typing import TYPE_CHECKING
 
+from chrys.app.cli.launch_cwd import resolve_workspace_selector
 from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.platform import get_platform
@@ -18,6 +19,7 @@ from chrys.foundation.util.session_ids import normalized_session_id, session_sho
 from chrys.orchestration.startup import bootstrap_runtime
 from chrys.service.approval.baseline_learning import PROMPT, learn, read_examples
 from chrys.service.approval.baselines import BaselineStore
+from chrys.service.workspaces.registry import WorkspaceRegistry
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -25,7 +27,7 @@ if TYPE_CHECKING:
 
 async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespace) -> int:
     from chrys.kernel import Message
-    from chrys.service.llm.clients import create_client
+    from chrys.service.llm.clients import scoped_client
     from chrys.service.llm.one_shot import get_final_response
     from chrys.service.profiles.models.options import effective_chat_options
     from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -42,12 +44,13 @@ async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespac
     folder = sessions / session_short_id(selected)
     if folder.parent != sessions or not folder.is_dir() or folder.is_symlink():
         raise ValueError("Unknown session")
-    examples = read_examples(folder, selected=selected)
+    examples = read_examples(
+        folder, selected=selected, registry=WorkspaceRegistry(config_dir / "workspaces.json").snapshot()
+    )
     if not examples:
         sys.stdout.write("No supported approval evidence in this session.\n")
         return 0
-    client = await create_client(profile)
-    try:
+    async with scoped_client(profile) as client:
 
         async def extract(payload: str) -> str:
             response = await get_final_response(
@@ -60,8 +63,6 @@ async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespac
             return response.text or ""
 
         rules = await learn(examples, args.anchors, extract)
-    finally:
-        await client.aclose()
     conflicts = tuple((x.root, x.workspace, x.operation, x.path) for x in examples if x.source == "negative")
     if rules or conflicts:
         store.update(rules, conflicts=conflicts)
@@ -78,6 +79,8 @@ def main(argv: list[str]) -> int:
     for action in ("activate", "revoke"):
         sub = actions.add_parser(action, help=f"{action.title()} one rule by ID")
         sub.add_argument("id")
+        if action == "activate":
+            sub.add_argument("--workspace", help="Bind a legacy rule to a workspace by name or ID when activating it")
     collect = actions.add_parser("learn", help="Extract rules from a saved session")
     collect.add_argument("--session", required=True)
     collect.add_argument("--model", required=True, help="An existing iCode model profile ID")
@@ -92,7 +95,10 @@ def main(argv: list[str]) -> int:
         if args.action == "revoke":
             store.update([], revoke=args.id)
         elif args.action == "activate":
-            store.update([], activate=args.id)
+            workspace = None
+            if args.workspace is not None:
+                workspace, _ = resolve_workspace_selector(args.workspace)
+            store.update([], activate=args.id, bind_workspace=workspace)
         else:
             sys.stdout.write(
                 json.dumps([{"id": r.id, **asdict(r)} for r in store.load()], ensure_ascii=True, indent=2) + "\n"

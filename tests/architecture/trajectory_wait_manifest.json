@@ -4271,8 +4271,11 @@
       ]
     },
     "chrys.service.approval.baseline_learning": {
-      "learn": [
+      "_extract_batch": [
         ["awaitable", "await extract(json.dumps(payload, ensure_ascii=False))", "unresolved"]
+      ],
+      "learn": [
+        ["wrapper", "await _extract_batch(batch, extract)", "unresolved", "chrys.service.approval.baseline_learning._extract_batch"]
       ]
     },
     "chrys.service.approval.correlation": {
