@@ -11,22 +11,43 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.workspace import same_directory
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
-from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
+from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY, read_analytics_item_id
 from chrys.foundation.util.session_ids import session_id_key, session_short_id
 from chrys.kernel.exchanges import DictAccessor, iter_exchanges
 from chrys.service.approval.actions import OPERATIONS, PARSE_VERSION
 from chrys.service.approval.baselines import Rule, path_pattern
+from chrys.service.session.sub_agent_transcript import complete_kernel_messages
 from chrys.service.workspaces.registry import RegistrySnapshot
 
 _PREFERENCE = re.compile(
     r"以后|今后|每次|总是|只限|这次|允许|不要|免审|无需|不用|直接|always|never|only|allow|without asking|from now on|this time",
     re.IGNORECASE,
 )
-_CORRECTION = re.compile(r"不要|别再|撤销|还是问|先问|never|stop|revoke|ask first|ask me", re.IGNORECASE)
+# A correction has a target and an explicit instruction about permission. Match the
+# entire clause after removing its target, so negation of *asking* and quoted or
+# conditional instructions do not silently become durable counterexamples.
 _REFER_BACK = re.compile(
-    r"刚才|上次|这个操作|这种操作|那次|that (?:call|action)|previous (?:call|action)", re.IGNORECASE
+    r"刚才(?:的)?|上次(?:的)?|(?:这|那)(?:个|种)操作|那次(?:操作)?|"
+    r"\b(?:(?:for|on|to) )?(?:that|this|the previous|previous) (?:call|action|operation)\b",
+    re.IGNORECASE,
+)
+_ZH_WITHDRAW = re.compile(
+    r"(?:以后|今后|下次)?(?:的?(?:操作|修改|编辑|覆盖|写入))?(?:时|前)?(?:请)?"
+    r"(?:(?:还是|每次都要|都要|需要|必须|要)?(?:先)?(?:问我|询问我|征得我同意)|"
+    r"(?:不要|别|不再|禁止)(?:再)?(?:免审|自动(?:批准|放行|通过)|直接放行|修改|编辑|覆盖|写入)|"
+    r"(?:撤销|取消)(?:对)?(?:的)?(?:免审|自动批准|授权)(?:规则)?)"
+)
+_EN_WITHDRAW = re.compile(
+    r"(?:(?:from now on|next time) )?(?:please )?(?:(?:always )?ask (?:me )?(?:first|"
+    r"before (?:editing|writing|overwriting|modifying)(?: it)?)|"
+    r"(?:always )?ask me|(?:never|do not|don't|stop) (?:auto[- ]approv(?:e|ing)(?: (?:edits|changes)(?: to)?)?|"
+    r"edit(?:ing)?|modify(?:ing)?|overwrit(?:e|ing)|writ(?:e|ing))|"
+    r"(?:revoke|withdraw) (?:the )?(?:approval|permission|authorization)(?: for)?)"
+    r"(?: (?:again|from now on|next time))?",
+    re.IGNORECASE,
 )
 
 _APPROVED = {"user", "judge", "auto", "approved"}
@@ -109,6 +130,53 @@ def _legacy_scope(meta: dict, registry: RegistrySnapshot | None) -> tuple[str, s
     return root, ""
 
 
+def _original_messages(state: dict) -> list[dict]:
+    """Use the same archive reconstruction as transcript replay, keeping each identified occurrence once."""
+    if not state.get("compressed_msgs"):
+        return state["messages"]
+    seen = set()
+    originals = []
+    for message in complete_kernel_messages(state):
+        props = message.get("additional_properties")
+        item_id = read_analytics_item_id(props)
+        if item_id:
+            if item_id in seen:
+                continue
+            seen.add(item_id)
+        originals.append(message)
+    return originals
+
+
+def _withdrawn_calls(query: str, calls: list[Example]) -> list[Example]:
+    """Resolve explicit file references first. A bare back-reference needs one possible action."""
+    if not calls or len(query) > 8000:
+        return []
+    # A bare filename can itself be permission wording (e.g. a file named "never").
+    # Require backticks to distinguish such single words from the instruction.
+    explicit = [
+        call
+        for call in calls
+        if f"`{call.path}`" in query or (("/" in call.path or "." in call.path) and call.path in query)
+    ]
+    targets = explicit or (calls if _REFER_BACK.search(query) else [])
+    if len({(c.root, c.workspace, c.operation, c.path) for c in targets}) != 1:
+        return []
+    path = targets[0].path
+    instruction = query
+    if explicit:
+        instruction = instruction.replace(f"`{path}`", " ")
+        if "/" in path or "." in path:
+            instruction = instruction.replace(path, " ")
+    instruction = _REFER_BACK.sub(" ", instruction).replace("\u2019", "'")
+    clauses = [part.strip() for part in re.split(r"[,\uFF0C。.\uFF01!;\uFF1B\n]+", instruction) if part.strip()]
+    if clauses and all(
+        _ZH_WITHDRAW.fullmatch("".join(part.split())) or _EN_WITHDRAW.fullmatch(" ".join(part.split()))
+        for part in clauses
+    ):
+        return targets
+    return []
+
+
 def read_examples(
     folder: Path, *, selected: str | None = None, registry: RegistrySnapshot | None = None
 ) -> list[Example]:
@@ -123,33 +191,29 @@ def read_examples(
     turn = -1
     legacy_scope = None
     result: list[Example] = []
-    messages = envelope["state"]["messages"]
+    turn_calls: list[Example] = []
+    seen_operations: set[str] = set()
+    messages = _original_messages(envelope["state"])
     accessor = DictAccessor()
     responses = {i for exchange in iter_exchanges(messages, accessor) for i in exchange.response_indices}
     for index, message in enumerate(messages):
         if accessor.has_marker(message):
+            kind = message["additional_properties"][HistoryMarkerKind.KEY]
+            if kind not in {HistoryMarkerKind.TURN, HistoryMarkerKind.INTERRUPTED}:
+                turn_calls.clear()
             turn = index
             query = ""
             continue
         contents = accessor.contents(message)
         if accessor.role(message) == "user":
-            preceding_turn = turn
             query = "\n".join(c["text"] for c in contents if c.get("type") == "text" and isinstance(c.get("text"), str))
             turn = index
             # A following correction counts even if the agent makes no further tool call.
-            if _CORRECTION.search(query) and result:
-                previous_items = []
-                for previous in reversed(result):
-                    if previous.turn != preceding_turn:
-                        break
-                    if previous.path not in query and not _REFER_BACK.search(query):
-                        continue
-                    previous_items.append(
-                        replace(
-                            previous, id=f"{previous.id}:correction:{index}", turn=index, query=query, source="negative"
-                        )
-                    )
-                result.extend(previous_items)
+            result.extend(
+                replace(previous, id=f"{previous.id}:correction:{index}", turn=index, query=query, source="negative")
+                for previous in _withdrawn_calls(query, turn_calls)
+            )
+            turn_calls.clear()
             continue
         if index not in responses:
             continue
@@ -205,18 +269,22 @@ def read_examples(
                 path_pattern(path)
             except ValueError:
                 continue
-            result.append(
-                Example(
-                    f"{session}:{opid or f'{index}.{ordinal}'}",
-                    turn,
-                    query,
-                    root,
-                    action["workspace"],
-                    operation,
-                    path,
-                    source,
-                )
+            if opid:
+                if opid in seen_operations:
+                    continue
+                seen_operations.add(opid)
+            example = Example(
+                f"{session}:{opid or f'{index}.{ordinal}'}",
+                turn,
+                query,
+                root,
+                action["workspace"],
+                operation,
+                path,
+                source,
             )
+            result.append(example)
+            turn_calls.append(example)
     return result
 
 

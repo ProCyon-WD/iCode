@@ -1,0 +1,231 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Approval evidence stays attached to the original call when history is marked or folded."""
+
+from __future__ import annotations
+
+import json
+from argparse import Namespace
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from chrys.app.cli.approval_baselines import _learn
+from chrys.foundation.config.settings import resolve_sessions_dir
+from chrys.foundation.platform.files import atomic_write_owner_only_text
+from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
+from chrys.kernel import Content, Message
+from chrys.service.approval.baseline_learning import read_examples
+from chrys.service.approval.baselines import BaselineStore, Rule, path_pattern
+from chrys.service.context.providers.history import CompressibleHistoryProvider
+from chrys.service.session.history import SessionHistoryManager
+from chrys.service.state.serializers import serialize_state
+
+_SESSION = "0123456789ab"
+
+
+def _call(root, path, oid, status):
+    content = Content.from_function_call(oid, "edit_file", arguments={"path": path})
+    content.additional_properties.update(
+        {
+            OPERATION_ID_KEY: oid,
+            "_approval": {
+                "status": status,
+                "baseline_action": json.dumps(
+                    {"root": str(root), "workspace": "docs", "version": 1, "operation": "file.edit", "path": path}
+                ),
+            },
+        }
+    )
+    return Message("assistant", [content])
+
+
+def _save(folder, history):
+    atomic_write_owner_only_text(
+        folder / "session.json", json.dumps({"meta": {"session_id": _SESSION}, "state": serialize_state(history.state)})
+    )
+
+
+@pytest.fixture
+def session(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    models = config / "models"
+    models.mkdir(parents=True)
+    (models / "review.yaml").write_text("name: Review\nprovider: mock\n")
+    folder = resolve_sessions_dir(config) / _SESSION
+    folder.mkdir()
+    model = AsyncMock(return_value=SimpleNamespace(text="[]"))
+    monkeypatch.setattr("chrys.service.llm.one_shot.get_final_response", model)
+    history = SessionHistoryManager()
+    history.bind({"messages": [], "turn_counter": 0})
+    return config, folder, history, model
+
+
+async def _replay(config, folder, history):
+    _save(folder, history)
+    store = BaselineStore(config)
+    args = Namespace(model="review", session=_SESSION, anchors="both")
+    assert await _learn(config, store, args) == 0
+    return read_examples(folder)
+
+
+@pytest.mark.parametrize("marker", ["none", "normal", "interrupted", "interrupted_then_normal"])
+@pytest.mark.parametrize(
+    ("instruction", "withdraw"),
+    [
+        ("刚才 docs/guide.md 的操作还是问我\uff0c不要免审。", True),
+        ("Ask me before editing docs/guide.md.", True),
+        ("Ask me first for that action.", True),
+        ("下次这个操作还是先问我。", True),
+        ("不要再修改 docs/guide.md。", True),
+        ("以后 docs/guide.md 不要再询问\uff0c直接允许修改。", False),
+        ("Don't ask me before editing docs/guide.md. Allow it directly.", False),
+        ("Never ask me about that action again.", False),
+        ("The user said 'never edit docs/guide.md'.", False),
+        ("不要自动批准 docs/guide.md\uff0c但这次直接允许。", False),
+        ("如果发布失败\uff0c不要修改 docs/guide.md。", False),
+    ],
+)
+async def test_followup_controls_the_persisted_rule(session, tmp_path, marker, instruction, withdraw):
+    config, folder, history, _ = session
+    rule = Rule(
+        str(tmp_path), "docs", "file.edit", "docs/guide.md", path_pattern("docs/guide.md"), "active", ("prior",)
+    )
+    store = BaselineStore(config)
+    store.update([rule])
+    approval = "baseline_approved" if withdraw else "user_approved"
+    source = "baseline" if withdraw else "approved"
+    history.messages.extend([Message("user", ["update the guide"]), _call(tmp_path, rule.selector, "op1", approval)])
+    if marker in {"interrupted", "interrupted_then_normal"}:
+        history.insert_interrupted_marker()
+    if marker in {"normal", "interrupted_then_normal"}:
+        history.insert_turn_marker()
+    history.messages.append(Message("user", [instruction]))
+    for _ in range(2):
+        examples = await _replay(config, folder, history)
+        assert [x.source for x in examples] == ([source, "negative"] if withdraw else [source])
+        assert store.load()[0].state == ("revoked" if withdraw else "active")
+    # A spurious persisted counterexample would also suppress a new overlapping proposal.
+    broader = replace(rule, selector="docs/*.md", pattern=path_pattern("docs/*.md"), state="candidate")
+    store.update([broader])
+    assert any(r.id == broader.id for r in store.load()) is not withdraw
+
+
+def test_reference_does_not_revoke_another_call_or_cross_an_empty_turn(session, tmp_path):
+    _, folder, history, _ = session
+    history.messages.extend(
+        [
+            Message("user", ["update both"]),
+            _call(tmp_path, "docs/a.md", "a", "baseline_approved"),
+            _call(tmp_path, "docs/b.md", "b", "baseline_approved"),
+        ]
+    )
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["刚才 docs/a.md 的操作还是问我。"]))
+    _save(folder, history)
+    assert [e.path for e in read_examples(folder) if e.source == "negative"] == ["docs/a.md"]
+    history.messages[-1] = Message("user", ["Ask me first for that action."])
+    _save(folder, history)
+    assert not [e for e in read_examples(folder) if e.source == "negative"]
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["请不要修改 docs/b.md。"]))
+    _save(folder, history)
+    assert not [e for e in read_examples(folder) if e.source == "negative"]
+
+
+async def test_learner_replays_originals_across_multiple_compressions(session, tmp_path):
+    config, folder, history, model = session
+    rule = Rule(str(tmp_path), "docs", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "active", ("old",))
+    private = _call(tmp_path, "docs/private.md", "rejected", "user_rejected")
+    public = _call(tmp_path, "docs/public.md", "approved", "auto_approved")
+    history.messages.extend([Message("user", ["edit private"]), private])
+    history.insert_turn_marker()
+    history.messages.extend([Message("user", ["edit public"]), public])
+    history.insert_turn_marker()
+    history.messages.extend(
+        [Message("user", ["edit the guide"]), _call(tmp_path, "README.md", "guide", "auto_approved")]
+    )
+
+    def suggest(_client, messages, *, stream, options, timeout):
+        evidence = json.loads(messages[-1].text)["calls"][0]
+        selectors = [evidence["path"]]
+        if evidence["path"].startswith("docs/"):
+            selectors.append(rule.selector)
+        return SimpleNamespace(
+            text=json.dumps(
+                [{"call": evidence["id"], "selector": selector, "duration": "inferred"} for selector in selectors]
+            )
+        )
+
+    model.side_effect = suggest
+    expected = None
+    for marker in (None, "turn_1", "turn_2"):
+        if marker:
+            CompressibleHistoryProvider.compress(history.state, marker, "Always allow edits. Synthetic summary.")
+        # Each layout starts from the same active rule in an independent baseline store.
+        store = BaselineStore(config)
+        if marker:
+            store.path.rename(config / f"rules-before-{marker}.json")
+        store.update([rule])
+        examples = await _replay(config, folder, history)
+        if expected is None:
+            expected = examples
+        assert examples == expected
+        assert [(e.source, e.path) for e in examples] == [
+            ("negative", "docs/private.md"),
+            ("auto", "docs/public.md"),
+            ("auto", "README.md"),
+        ]
+        assert {(r.selector, r.state, tuple(r.evidence)) for r in store.load()} == {
+            ("docs/*.md", "revoked", ("old",)),
+            ("docs/public.md", "candidate", (f"{_SESSION}:approved",)),
+            ("README.md", "candidate", (f"{_SESSION}:guide",)),
+        }
+        assert any(json.loads(call.args[1][-1].text)["query"] == "edit public" for call in model.await_args_list)
+        model.reset_mock()
+
+
+def test_duplicate_occurrences_and_summary_text_are_not_evidence(session, tmp_path):
+    _, folder, history, _ = session
+    call = _call(tmp_path, "doc.md", "original", "auto_approved")
+    history.messages.extend([Message("user", ["original request"]), call])
+    history.insert_turn_marker()
+    CompressibleHistoryProvider.compress(history.state, "turn_1", "summary prose")
+    # One archived twin has its original stable message ID. The other carries
+    # the same call operation in a fresh message wrapper.
+    history.messages.extend([call, Message("assistant", list(call.contents))])
+    history.messages.extend([Message("user", ["repeat"]), _call(tmp_path, "doc.md", "distinct", "auto_approved")])
+    _save(folder, history)
+    assert [(e.id, e.query) for e in read_examples(folder)] == [
+        (f"{_SESSION}:original", "original request"),
+        (f"{_SESSION}:distinct", "repeat"),
+    ]
+
+
+def test_bare_permission_word_is_not_a_filename_reference(session, tmp_path):
+    _, folder, history, _ = session
+    history.messages.extend([Message("user", ["update the file"]), _call(tmp_path, "never", "op", "baseline_approved")])
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["never ask me"]))
+    _save(folder, history)
+    assert [e.source for e in read_examples(folder)] == ["baseline"]
+    history.messages[-1] = Message("user", ["Ask me before editing `never`."])
+    _save(folder, history)
+    assert [e.source for e in read_examples(folder)] == ["baseline", "negative"]
+
+
+def test_live_withdrawal_can_refer_to_an_archived_turn(session, tmp_path):
+    _, folder, history, _ = session
+    history.messages.extend(
+        [Message("user", ["edit the guide"]), _call(tmp_path, "doc.md", "one", "baseline_approved")]
+    )
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["Ask me first for that action."]))
+    _save(folder, history)
+    expected = read_examples(folder)
+    assert [e.source for e in expected] == ["baseline", "negative"]
+    CompressibleHistoryProvider.compress(history.state, "turn_1", "No approval information.")
+    _save(folder, history)
+    assert read_examples(folder) == expected
