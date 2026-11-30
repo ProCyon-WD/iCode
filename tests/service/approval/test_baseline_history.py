@@ -229,3 +229,87 @@ def test_live_withdrawal_can_refer_to_an_archived_turn(session, tmp_path):
     CompressibleHistoryProvider.compress(history.state, "turn_1", "No approval information.")
     _save(folder, history)
     assert read_examples(folder) == expected
+
+
+@pytest.mark.parametrize(
+    ("query", "previous_scope", "local"),
+    [
+        ("这次会话改文档还是先问我。", "workspace", True),
+        ("For this session, ask me before editing docs/public.md.", "workspace", True),
+        ("Ask me first for that action.", "session", True),
+        ("这个项目以后改文档都先问我。", "session", False),
+    ],
+)
+async def test_scoped_correction_leaves_other_sessions_and_files_usable(
+    session, tmp_path, query, previous_scope, local
+):
+    config, folder, history, _ = session
+    rule = Rule(str(tmp_path), "docs", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "active", ("old",))
+    store = BaselineStore(config)
+    store.update([rule])
+    call = _call(tmp_path, "docs/public.md", "a", "baseline_approved")
+    approval = call.contents[0].additional_properties["_approval"]
+    action = json.loads(approval["baseline_action"])
+    approval["baseline_action"] = json.dumps({**action, "baseline_scope": previous_scope})
+    history.messages.extend([Message("user", ["edit the guide"]), call])
+    history.insert_turn_marker()
+    history.messages.append(Message("user", [query]))
+    for _ in range(2):
+        examples = await _replay(config, folder, history)
+        assert [(e.source, e.session_only) for e in examples][-1] == ("negative", local)
+        assert not store.matching(rule.root, "docs", "file.edit", "docs/public.md", _SESSION)
+        other = store.matching(rule.root, "docs", "file.edit", "docs/public.md", "000000000001")
+        sibling = store.matching(rule.root, "docs", "file.edit", "docs/other.md", _SESSION)
+        assert other == sibling == ((rule.id,) if local else ())
+    if local:
+        exception = next(r for r in store.load() if r.session_id == _SESSION)
+        store.update([], activate=exception.id)
+        await _replay(config, folder, history)
+        assert store.matching(rule.root, "docs", "file.edit", "docs/public.md", _SESSION) == (exception.id,)
+
+
+@pytest.mark.parametrize(
+    ("wording", "duration", "session_only"),
+    [
+        ("In this session, allow edits to doc.md.", "inferred", True),
+        ("只限本次会话\uff0c允许编辑 doc.md。", "session", True),
+        ("Always allow edits to doc.md.", "ongoing", False),
+        ("Just this once, allow editing doc.md.", "inferred", None),
+    ],
+)
+async def test_learn_scope_comes_from_saved_session(session, tmp_path, wording, duration, session_only):
+    config, folder, history, model = session
+    history.messages.extend([Message("user", [wording]), _call(tmp_path, "doc.md", "a", "user_approved")])
+    model.return_value = SimpleNamespace(
+        text=json.dumps(
+            {
+                "call": f"{_SESSION}:a",
+                "selector": "doc.md",
+                "duration": duration,
+                "quote": wording,
+            }
+        )
+    )
+    await _replay(config, folder, history)
+    rules = BaselineStore(config).load()
+    if session_only is None:
+        assert not rules
+    else:
+        (rule,) = rules
+        assert rule.state == "candidate"
+        assert rule.session_id == (_SESSION if session_only else None)
+
+
+async def test_rejection_after_a_session_pause_stays_local(session, tmp_path):
+    config, folder, history, _ = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "doc.md", path_pattern("doc.md"), "active", ("old",))
+    store.update([rule])
+    call = _call(tmp_path, "doc.md", "asked-again", "user_rejected")
+    approval = call.contents[0].additional_properties["_approval"]
+    action = json.loads(approval["baseline_action"])
+    approval["baseline_action"] = json.dumps({**action, "baseline_scope": "session"})
+    history.messages.extend([Message("user", ["edit the guide"]), call])
+    await _replay(config, folder, history)
+    assert not store.matching(rule.root, rule.workspace, rule.operation, rule.selector, _SESSION)
+    assert store.matching(rule.root, rule.workspace, rule.operation, rule.selector, "000000000001") == (rule.id,)

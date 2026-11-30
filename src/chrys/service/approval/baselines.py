@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 from chrys.foundation.models.workspace import same_directory
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes, secure_open_owner_only_binary
 from chrys.foundation.util.lock import FileLock
+from chrys.foundation.util.session_ids import normalized_session_id
 from chrys.service.approval.actions import OPERATIONS
 
 if TYPE_CHECKING:
@@ -51,10 +52,20 @@ class Rule:
     pattern: str
     state: Literal["active", "candidate", "revoked"]
     evidence: tuple[str, ...]
+    session_id: str | None = None
+
+    @property
+    def scope(self) -> str:
+        if self.session_id is not None:
+            return "session"
+        return "workspace" if self.workspace else "workdir"
 
     @property
     def id(self) -> str:
-        raw = json.dumps([self.root, self.workspace, self.operation, self.selector], ensure_ascii=True)
+        identity = [self.root, self.workspace, self.operation, self.selector]
+        if self.session_id is not None:
+            identity.append(self.session_id)
+        raw = json.dumps(identity, ensure_ascii=True)
         return hashlib.sha256(raw.encode()).hexdigest()[:24]
 
     def matches(self, operation: str, path: str) -> bool:
@@ -65,6 +76,10 @@ class Rule:
             not isinstance(self.root, str)
             or not os.path.isabs(self.root)
             or not isinstance(self.workspace, str)
+            or (
+                self.session_id is not None
+                and (not isinstance(self.session_id, str) or normalized_session_id(self.session_id) != self.session_id)
+            )
             or self.operation not in OPERATIONS
             or self.pattern != path_pattern(self.selector)
             or self.state not in {"active", "candidate", "revoked"}
@@ -90,11 +105,13 @@ class BaselineStore:
         if len(blob) > _MAX_BYTES:
             raise ValueError("Baseline file too large")
         doc = json.loads(blob)
-        if not isinstance(doc, dict) or doc.get("version") != 1:
+        if not isinstance(doc, dict) or doc.get("version") not in (1, 2):
             raise ValueError("Unknown baseline format")
         rows = doc.get("rules")
         if not isinstance(rows, list) or len(rows) > MAX_RULES:
             raise ValueError("Invalid baseline list")
+        if not all(isinstance(row, dict) and ("session_id" in row) == (doc["version"] == 2) for row in rows):
+            raise ValueError("Invalid baseline scope fields")
         samples = doc.get("counterexamples", [])
         if not isinstance(samples, list) or len(samples) > MAX_RULES:
             raise ValueError("Invalid baseline counterexample list")
@@ -110,18 +127,35 @@ class BaselineStore:
         rules, _ = self._read()
         return rules
 
-    def matching(self, root: str, workspace: str, operation: str, path: str) -> tuple[str, ...]:
+    def applicable_rules(
+        self, root: str, workspace: str, operation: str, path: str, session_id: str | None = None
+    ) -> tuple[Rule, ...]:
+        """Return the session veto, or the active rules from the closest matching scope."""
+        current = normalized_session_id(session_id) if session_id else None
+        shared = []
+        local = []
         try:
-            return tuple(
-                rule.id
-                for rule in self.load()
-                if rule.state == "active"
-                and rule.root == root
-                and rule.workspace == workspace
-                and rule.matches(operation, path)
-            )
+            for rule in self.load():
+                if rule.root != root or rule.workspace != workspace or not rule.matches(operation, path):
+                    continue
+                if rule.session_id is None:
+                    if rule.state == "active":
+                        shared.append(rule)
+                elif rule.session_id == current:
+                    if rule.state == "revoked":
+                        return (rule,)
+                    if rule.state == "active":
+                        local.append(rule)
         except OSError, ValueError, TypeError, RecursionError:
             return ()
+        return tuple(local or shared)
+
+    def matching(
+        self, root: str, workspace: str, operation: str, path: str, session_id: str | None = None
+    ) -> tuple[str, ...]:
+        return tuple(
+            r.id for r in self.applicable_rules(root, workspace, operation, path, session_id) if r.state == "active"
+        )
 
     def update(
         self,
@@ -130,6 +164,8 @@ class BaselineStore:
         revoke: str | None = None,
         activate: str | None = None,
         bind_workspace: Workspace | None = None,
+        session_id: str | None = None,
+        session_withdrawals: tuple[Rule, ...] = (),
         conflicts: tuple[tuple[str, str, str, str], ...] = (),
     ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,9 +178,16 @@ class BaselineStore:
                 if selected not in rules:
                     raise ValueError("Unknown baseline ID")
                 rule = rules[selected]
+                if session_id is not None:
+                    if bind_workspace is not None or rule.session_id not in {None, session_id}:
+                        raise ValueError("Cannot move a rule between scopes")
+                    # Narrowing a shared candidate leaves its shared record inert.
+                    scoped = replace(rule, session_id=session_id)
+                    rule = rules.get(scoped.id, scoped)
                 if bind_workspace is not None:
                     if (
                         not activate
+                        or rule.session_id is not None
                         or not bind_workspace.id
                         or (rule.workspace and rule.workspace != bind_workspace.id)
                     ):
@@ -187,8 +230,25 @@ class BaselineStore:
                     for root, workspace, operation, path in conflicts
                 ):
                     rules[key] = replace(rule, state="revoked")
+            for withdrawal in session_withdrawals:
+                if withdrawal.session_id is None or withdrawal.state != "revoked":
+                    raise ValueError("Expected a session withdrawal")
+                previous = rules.get(withdrawal.id)
+                if previous:
+                    if set(withdrawal.evidence).issubset(previous.evidence):
+                        continue  # Replaying this event must respect a subsequent manual activation.
+                    withdrawal = replace(
+                        withdrawal, evidence=tuple(dict.fromkeys((*previous.evidence, *withdrawal.evidence)))[-64:]
+                    )
+                rules[withdrawal.id] = withdrawal
+            # Older readers must fail closed when a session exception exists.
+            scoped_format = any(rule.session_id is not None for rule in rules.values())
+            rows = [asdict(rule) for rule in rules.values()]
+            if not scoped_format:
+                for row in rows:
+                    del row["session_id"]
             data = json.dumps(
-                {"version": 1, "rules": [asdict(rule) for rule in rules.values()], "counterexamples": sorted(history)},
+                {"version": 2 if scoped_format else 1, "rules": rows, "counterexamples": sorted(history)},
                 indent=2,
             ).encode()
             if len(data) > _MAX_BYTES or max(len(rules), len(history)) > MAX_RULES:

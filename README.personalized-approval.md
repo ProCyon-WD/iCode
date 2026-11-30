@@ -44,8 +44,12 @@ END
    | 目的 | 命令 |
    | --- | --- |
    | 启用候选，使其参与之后的审批 | `uv run icode approval baseline activate RULE_ID` |
+   | 仅在指定的已保存会话中启用候选 | `uv run icode approval baseline activate RULE_ID --session SESSION_ID` |
+   | 仅在指定会话暂停该规则并回退到原生审批 | `uv run icode approval baseline revoke RULE_ID --session SESSION_ID` |
    | 将空工作区的历史规则绑定到同一主目录下的命名工作区并启用 | `uv run icode approval baseline activate RULE_ID --workspace "工作区名称"` |
    | 撤销授权，使规则停止匹配 | `uv run icode approval baseline revoke RULE_ID` |
+
+`list` 的 `scope` 和 `session_id` 显示生效范围。会话级规则有独立 ID，恢复原会话时生效，其他会话或分叉会话继续使用自己的规则。共享候选默认按工作区及实际根目录复用。
 
 规则保存在当前用户的 iCode 配置目录下的 `approval-baselines.json` 中。已由基线放行的调用不会成为新的正例。分支自带的测试覆盖了两种工具共用一条规则、复合命令回退等行为。
 

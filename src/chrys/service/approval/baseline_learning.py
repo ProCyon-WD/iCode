@@ -15,7 +15,7 @@ from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.workspace import same_directory
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY, read_analytics_item_id
-from chrys.foundation.util.session_ids import session_id_key, session_short_id
+from chrys.foundation.util.session_ids import normalized_session_id, session_id_key, session_short_id
 from chrys.kernel.exchanges import DictAccessor, iter_exchanges
 from chrys.service.approval.actions import OPERATIONS, PARSE_VERSION
 from chrys.service.approval.baselines import Rule, path_pattern
@@ -34,10 +34,23 @@ _REFER_BACK = re.compile(
     r"\b(?:(?:for|on|to) )?(?:that|this|the previous|previous) (?:call|action|operation)\b",
     re.IGNORECASE,
 )
+_SESSION_SCOPE = re.compile(
+    r"(?:仅|只)?(?:在|限)?(?:本次|这次|本|当前|这个)(?:会话|对话)(?:期间|中|里|内)?|"
+    r"\b(?:(?:only |just )?(?:in |for |during )?(?:the rest of )?(?:this|the current) (?:session|conversation))(?: only)?\b",
+    re.IGNORECASE,
+)
+_ONE_TIME = re.compile(
+    r"(?:仅限|只限|就|仅|只)(?:这一次|这次|本次)(?!会话|对话)|仅此一次|\b(?:just this once|only this once|this time only)\b",
+    re.IGNORECASE,
+)
+_WORKSPACE_SCOPE = re.compile(
+    r"(?:在)?(?:这个|该|本|当前)(?:工作区|项目)(?:中|里|内)?|\b(?:in |for )?(?:this|the current) (?:workspace|project)\b",
+    re.IGNORECASE,
+)
 _ZH_WITHDRAW = re.compile(
-    r"(?:以后|今后|下次)?(?:的?(?:操作|修改|编辑|覆盖|写入))?(?:时|前)?(?:请)?"
-    r"(?:(?:还是|每次都要|都要|需要|必须|要)?(?:先)?(?:问我|询问我|征得我同意)|"
-    r"(?:不要|别|不再|禁止)(?:再)?(?:免审|自动(?:批准|放行|通过)|直接放行|修改|编辑|覆盖|写入)|"
+    r"(?:以后|今后|下次)?(?:的?(?:操作|修改|编辑|覆盖|写入|改文档|改))?(?:时|前)?(?:请)?"
+    r"(?:(?:还是|每次都要|都要|都|需要|必须|要)?(?:先)?(?:问我|询问我|征得我同意)|"
+    r"(?:不要|别|不再|禁止)(?:再)?(?:免审|自动(?:批准|放行|通过)|直接放行|修改|编辑|覆盖|写入|改)|"
     r"(?:撤销|取消)(?:对)?(?:的)?(?:免审|自动批准|授权)(?:规则)?)"
 )
 _EN_WITHDRAW = re.compile(
@@ -60,6 +73,7 @@ duration and quote. Choose duration by these criteria:
   judge approval, or native auto-approval is enough evidence to propose its exact path, even with
   no preference wording. Repeated compatible decisions can support a direct-child suffix selector.
   Set quote to null when the evidence is the decision alone.
+- session: the user limited repeat approvals to this session. Quote the restriction.
 - ongoing: the user explicitly requested a standing preference. Quote their exact words.
 - once: the user explicitly limited permission to this occasion. Omit this candidate.
 Preserve exclusions and conditions. Omit rules whose content, tool or task restrictions cannot be
@@ -78,6 +92,22 @@ class Example:
     operation: str
     path: str
     source: str
+    session_id: str | None = None
+    session_only: bool = False
+
+    def session_withdrawal(self) -> Rule:
+        if self.session_id is None or not self.session_only or self.source != "negative":
+            raise ValueError("Missing session withdrawal evidence")
+        return Rule(
+            self.root,
+            self.workspace,
+            self.operation,
+            self.path,
+            path_pattern(self.path),
+            "revoked",
+            (f"{self.id}:negative",),
+            self.session_id,
+        )
 
 
 def _resolutions(folder: Path, session: str) -> dict[str, dict]:
@@ -147,7 +177,7 @@ def _original_messages(state: dict) -> list[dict]:
     return originals
 
 
-def _withdrawn_calls(query: str, calls: list[Example]) -> list[Example]:
+def _withdrawn_calls(query: str, calls: list[Example], turn: int) -> list[Example]:
     """Resolve explicit file references first. A bare back-reference needs one possible action."""
     if not calls or len(query) > 8000:
         return []
@@ -158,7 +188,8 @@ def _withdrawn_calls(query: str, calls: list[Example]) -> list[Example]:
         for call in calls
         if f"`{call.path}`" in query or (("/" in call.path or "." in call.path) and call.path in query)
     ]
-    targets = explicit or (calls if _REFER_BACK.search(query) else [])
+    scoped = _SESSION_SCOPE.search(query) or _WORKSPACE_SCOPE.search(query)
+    targets = explicit or (calls if _REFER_BACK.search(query) or scoped else [])
     if len({(c.root, c.workspace, c.operation, c.path) for c in targets}) != 1:
         return []
     path = targets[0].path
@@ -168,12 +199,27 @@ def _withdrawn_calls(query: str, calls: list[Example]) -> list[Example]:
         if "/" in path or "." in path:
             instruction = instruction.replace(path, " ")
     instruction = _REFER_BACK.sub(" ", instruction).replace("\u2019", "'")
+    local = bool(_SESSION_SCOPE.search(instruction))
+    shared = bool(_WORKSPACE_SCOPE.search(instruction))
+    if local and shared:
+        return []
+    instruction = _WORKSPACE_SCOPE.sub(" ", _SESSION_SCOPE.sub(" ", instruction))
     clauses = [part.strip() for part in re.split(r"[,\uFF0C。.\uFF01!;\uFF1B\n]+", instruction) if part.strip()]
     if clauses and all(
         _ZH_WITHDRAW.fullmatch("".join(part.split())) or _EN_WITHDRAW.fullmatch(" ".join(part.split()))
         for part in clauses
     ):
-        return targets
+        return [
+            replace(
+                call,
+                id=f"{call.id}:correction:{turn}",
+                turn=turn,
+                query=query,
+                source="negative",
+                session_only=local or (call.session_only and not shared),
+            )
+            for call in targets
+        ]
     return []
 
 
@@ -209,10 +255,7 @@ def read_examples(
             query = "\n".join(c["text"] for c in contents if c.get("type") == "text" and isinstance(c.get("text"), str))
             turn = index
             # A following correction counts even if the agent makes no further tool call.
-            result.extend(
-                replace(previous, id=f"{previous.id}:correction:{index}", turn=index, query=query, source="negative")
-                for previous in _withdrawn_calls(query, turn_calls)
-            )
+            result.extend(_withdrawn_calls(query, turn_calls, turn))
             turn_calls.clear()
             continue
         if index not in responses:
@@ -282,6 +325,9 @@ def read_examples(
                 operation,
                 path,
                 source,
+                normalized_session_id(session),
+                bool(_SESSION_SCOPE.search(query))
+                or (action.get("baseline_scope") == "session" and not _WORKSPACE_SCOPE.search(query)),
             )
             result.append(example)
             turn_calls.append(example)
@@ -295,7 +341,7 @@ def slices(examples: Iterable[Example], anchors: str) -> Iterable[list[Example]]
     for item in examples:
         if item.source in {"negative", "baseline"}:
             continue
-        by_query = bool(_PREFERENCE.search(item.query))
+        by_query = bool(_PREFERENCE.search(item.query)) or item.session_only
         by_call = item.source in _APPROVED
         if (anchors != "call" and by_query) or (anchors != "query" and by_call):
             groups.setdefault((item.turn, item.root, item.workspace), []).append(item)
@@ -321,7 +367,7 @@ def _decode_suggestions(text: str) -> list[dict]:
             isinstance(row, dict)
             and isinstance(row.get("call"), str)
             and isinstance(row.get("selector"), str)
-            and row.get("duration") in ("once", "ongoing", "inferred")
+            and row.get("duration") in ("once", "session", "ongoing", "inferred")
             for row in rows
         )
     ):
@@ -347,21 +393,27 @@ async def _extract_batch(batch: list[Example], extract: Callable[[str], Awaitabl
 async def learn(examples: list[Example], anchors: str, extract: Callable[[str], Awaitable[str]]) -> list[Rule]:
     rules: dict[str, Rule] = {}
     for group in slices(examples, anchors):
-        if len(group[0].query) > 8000:
-            continue  # Truncation could hide a permission constraint.
+        # Truncation could hide a constraint; a one-off approval cannot be reused.
+        if len(group[0].query) > 8000 or _ONE_TIME.search(_SESSION_SCOPE.sub(" ", group[0].query)):
+            continue
         for start in range(0, len(group), 20):
             batch = group[start : start + 20]
             by_id = {x.id: x for x in batch}
             for row in await _extract_batch(batch, extract):
                 item = by_id.get(row["call"])
-                if item is None or row.get("duration") not in ("ongoing", "inferred"):
+                if item is None or row.get("duration") not in ("ongoing", "session", "inferred"):
                     continue
                 quote = row.get("quote")
                 if quote is not None and (not isinstance(quote, str) or quote not in item.query):
                     continue
-                if not quote and (row["duration"] == "ongoing" or item.source not in _APPROVED):
+                if not quote and (row["duration"] in {"ongoing", "session"} or item.source not in _APPROVED):
                     continue
-                if item.source not in _APPROVED and not _PREFERENCE.search(quote or ""):
+                if item.source not in _APPROVED and not (
+                    _PREFERENCE.search(quote or "") or _SESSION_SCOPE.search(quote or "")
+                ):
+                    continue
+                local = item.session_only or row["duration"] == "session"
+                if local and not item.session_id:
                     continue
                 selector = row["selector"]
                 try:
@@ -378,9 +430,11 @@ async def learn(examples: list[Example], anchors: str, extract: Callable[[str], 
                     pattern,
                     "candidate",
                     (item.id,),
+                    item.session_id if local else None,
                 )
                 if any(
                     x.source == "negative"
+                    and (not x.session_only or (rule.session_id is not None and x.session_id == rule.session_id))
                     and x.root == rule.root
                     and x.workspace == rule.workspace
                     and rule.matches(x.operation, x.path)

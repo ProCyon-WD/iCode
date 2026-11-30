@@ -109,8 +109,13 @@ class ApprovalReuseBinding:
         if action is None:
             return PreparedReuse(targets, candidate)
         observation = self.observation(action)
-        ids = self.baselines.matching(action.root, self.workspace_id or "", action.operation, action.path)
-        if ids:
+        matches = self.baselines.applicable_rules(
+            action.root, self.workspace_id or "", action.operation, action.path, self.session_id
+        )
+        if matches:
+            observation["baseline_scope"] = matches[0].scope
+            if matches[0].state == "revoked":
+                return PreparedReuse(targets, candidate, observation=observation)
             literal = action.literal
             if literal is not None:
                 targets = ApprovedTargets(
@@ -121,7 +126,9 @@ class ApprovalReuseBinding:
                 )
             else:
                 targets = ApprovedTargets(files=(action.target,), existed=action.existed)
-        return PreparedReuse(targets, candidate, observation=observation, baseline_ids=ids)
+        return PreparedReuse(
+            targets, candidate, observation=observation, baseline_ids=tuple(rule.id for rule in matches)
+        )
 
     def action(self, context: FunctionInvocationContext) -> FileAction | None:
         if not self.supports(context) or not isinstance(context.arguments, dict):

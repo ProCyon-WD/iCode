@@ -12,11 +12,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from chrys.app.cli import approval_baselines
+from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform import get_platform
+from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.actions import parse_action, parse_literal
@@ -72,7 +74,7 @@ async def test_one_rule_approves_both_real_tools_and_delegates_compound(tmp_path
     (tmp_path / "docs").mkdir()
     target = tmp_path / "docs" / "guide.md"
     target.write_text("before\n")
-    runtime = SessionEnvironment.capture("session", Workspace.from_cwd(str(tmp_path)))
+    runtime = SessionEnvironment.capture("001122334455", Workspace.from_cwd(str(tmp_path)))
     runtime = replace(
         runtime,
         platform=replace(
@@ -116,6 +118,17 @@ async def test_one_rule_approves_both_real_tools_and_delegates_compound(tmp_path
         await invoke("bash", {"command": "cd docs && cat <<'END' > guide.md\nother\nEND", "reason": "update"})
         assert len(requests) == 1
         assert target.read_text() == "literal text\n"
+
+        binding.baselines.update([], revoke=rule.id, session_id=runtime.session_id)
+        await invoke("write_file", {"path": "docs/guide.md", "content": "blocked", "overwrite": True})
+        assert len(requests) == 2
+        assert target.read_text() == "literal text\n"
+        denied = middleware.drain_decisions()[-1]
+        assert denied["status"] == "user_rejected"
+        assert json.loads(denied["baseline_action"])["baseline_scope"] == "session"
+        assert binding.baselines.matching(str(tmp_path), "", rule.operation, "docs/guide.md", "223344556677") == (
+            rule.id,
+        )
     finally:
         await middleware.close()
 
@@ -284,10 +297,10 @@ async def test_extract_model_formats_and_retry(tmp_path, shape):
         assert first == second
 
 
-async def test_legacy_session_membership_learns_and_matches_named_workspace(tmp_path):
+async def test_legacy_session_membership_learns_and_matches_named_workspace(tmp_path, tmp_path_factory):
     registry = WorkspaceRegistry(tmp_path / "workspaces.json")
     workspace = registry.create("Docs", str(tmp_path))
-    other = registry.create("Another workspace", str(tmp_path))
+    other = registry.create("Another workspace", str(tmp_path), folders=(str(tmp_path_factory.mktemp("reference")),))
     session_id = "123456789abc"
     registry.set_session_workspace(session_id, workspace.id)
     session = {
@@ -330,11 +343,11 @@ async def test_legacy_session_membership_learns_and_matches_named_workspace(tmp_
     assert read_examples(tmp_path, registry=registry.snapshot())[0].workspace == ""
 
 
-def test_cli_rebind_existing_legacy_active_rule(tmp_path, capsys, monkeypatch):
+def test_cli_rebind_existing_legacy_active_rule(tmp_path, capsys, monkeypatch, tmp_path_factory):
     monkeypatch.setattr(approval_baselines, "bootstrap_runtime", lambda **kwargs: None)
     registry = WorkspaceRegistry()
     docs = registry.create("Docs", str(tmp_path))
-    another = registry.create("Another", str(tmp_path))
+    another = registry.create("Another", str(tmp_path), folders=(str(tmp_path_factory.mktemp("reference")),))
     other_root = tmp_path / "other"
     other_root.mkdir()
     registry.create("Unrelated", str(other_root))
@@ -356,3 +369,50 @@ def test_cli_rebind_existing_legacy_active_rule(tmp_path, capsys, monkeypatch):
     assert approval_baselines.main(["revoke", scoped.id]) == 0
     assert approval_baselines.main(["activate", legacy.id, "--workspace", docs.id]) == 1
     assert not store.matching(legacy.root, docs.id, legacy.operation, legacy.selector)
+
+
+def test_scoped_cli_decisions_persist_and_preserve_legacy_identity(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(approval_baselines, "bootstrap_runtime", lambda **kwargs: None)
+    config = get_platform().config_dir
+    store = BaselineStore(config)
+    parent = "0123456789ab0123456789ab01234567"
+    other = "0123456789abffffffffffffffffffff"
+    short = parent[:12]
+    folder = resolve_sessions_dir(config) / short
+    folder.mkdir()
+    atomic_write_owner_only_text(folder / "session.json", json.dumps({"meta": {"session_id": parent}}))
+    rule = Rule(str(tmp_path), "ws", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "candidate", ("evt",))
+    store.update([rule])
+    assert json.loads(store.path.read_text())["version"] == 1
+    assert approval_baselines.main(["activate", rule.id, "--session", ""]) == 1
+    assert approval_baselines.main(["activate", rule.id, "--session", other]) == 1
+    assert approval_baselines.main(["activate", rule.id, "--session", short.upper()]) == 0
+    scoped = replace(rule, session_id=parent)
+    assert scoped.id != rule.id
+    assert {(r.id, r.state) for r in store.load()} == {(rule.id, "candidate"), (scoped.id, "active")}
+
+    def matching(sid):
+        return BaselineStore(config).matching(str(tmp_path), "ws", "file.edit", "docs/file.md", sid)
+
+    assert matching(parent) == (scoped.id,)
+    assert matching(short) == matching(other) == matching(None) == ()
+    assert not store.matching(str(tmp_path), "other", "file.edit", "docs/file.md", parent)
+    assert approval_baselines.main(["activate", rule.id]) == 0
+    assert matching(other) == (rule.id,)
+    assert approval_baselines.main(["revoke", rule.id, "--session", parent]) == 0
+    store.update([scoped])
+    assert not matching(parent)
+    assert matching(other) == (rule.id,)
+    assert approval_baselines.main(["activate", scoped.id]) == 0
+    assert matching(parent) == (scoped.id,)
+    capsys.readouterr()
+    assert approval_baselines.main(["list"]) == 0
+    assert {(r["scope"], r["session_id"]) for r in json.loads(capsys.readouterr().out)} == {
+        ("session", parent),
+        ("workspace", None),
+    }
+    broken = json.loads(store.path.read_text())
+    assert broken["version"] == 2
+    del next(r for r in broken["rules"] if r["session_id"] == parent)["session_id"]
+    atomic_write_owner_only_text(store.path, json.dumps(broken))
+    assert not matching(other)
