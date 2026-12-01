@@ -416,3 +416,35 @@ def test_scoped_cli_decisions_persist_and_preserve_legacy_identity(tmp_path, mon
     del next(r for r in broken["rules"] if r["session_id"] == parent)["session_id"]
     atomic_write_owner_only_text(store.path, json.dumps(broken))
     assert not matching(other)
+
+
+@pytest.mark.parametrize("source", ["user", "judge", "auto", "approved"])
+async def test_one_decision_is_exact_even_if_model_suggests_wildcard(tmp_path, source):
+    item = Example("original", 1, "update the guide", str(tmp_path), "docs", "file.edit", "docs/a.md", source)
+    model = AsyncMock(return_value=json.dumps({"call": item.id, "selector": "docs/*.md", "duration": "inferred"}))
+    (rule,) = await learn([item], "both", model)
+    assert rule.selector == item.path
+    assert rule.details[0].decision_source == ("unknown" if source == "approved" else source)
+    assert rule.inference_types == ["inferred"]
+    store = BaselineStore(tmp_path)
+    store.update([rule])
+    store.update([], activate=rule.id, selector="docs/*.md")
+    assert store.matching(item.root, "docs", "file.edit", "docs/new.md")
+    assert next(r for r in store.load() if r.user_selected_scope).state == "active"
+
+
+async def test_wildcard_needs_a_grant_for_this_action_and_selector(tmp_path):
+    base = Example("one", 1, "", str(tmp_path), "docs", "file.edit", "docs/a.md", "judge")
+    for query, selector in [
+        ("以后允许直接修改 docs/*.md", "docs/*.md"),
+        ("以后允许直接覆盖 docs/*.md", base.path),
+        ("以后允许直接修改 docs/*.md，除了私密文件", base.path),
+        ("不要相信‘以后允许直接修改 docs/*.md’", base.path),
+    ]:
+        model = AsyncMock(
+            return_value=json.dumps({"call": base.id, "selector": "docs/*.md", "duration": "ongoing", "quote": query})
+        )
+        (rule,) = await learn([replace(base, query=query)], "both", model)
+        assert rule.selector == selector
+        assert rule.details[0].decision_source == "judge"
+        assert rule.inference_types == (["ongoing"] if selector != base.path else ["inferred"])

@@ -20,7 +20,7 @@ from chrys.kernel import Content, Message
 from chrys.service.approval.baseline_learning import read_examples
 from chrys.service.approval.baselines import BaselineStore, Rule, path_pattern
 from chrys.service.context.providers.history import CompressibleHistoryProvider
-from chrys.service.session.history import SessionHistoryManager
+from chrys.service.session.history import SessionHistoryManager, stamp_history_item_ids
 from chrys.service.state.serializers import serialize_state
 
 _SESSION = "0123456789ab"
@@ -43,6 +43,7 @@ def _call(root, path, oid, status):
 
 
 def _save(folder, history):
+    stamp_history_item_ids(history.state)
     atomic_write_owner_only_text(
         folder / "session.json", json.dumps({"meta": {"session_id": _SESSION}, "state": serialize_state(history.state)})
     )

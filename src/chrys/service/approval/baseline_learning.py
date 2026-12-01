@@ -18,7 +18,7 @@ from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY, read_analytic
 from chrys.foundation.util.session_ids import normalized_session_id, session_id_key, session_short_id
 from chrys.kernel.exchanges import DictAccessor, iter_exchanges
 from chrys.service.approval.actions import OPERATIONS, PARSE_VERSION
-from chrys.service.approval.baselines import Rule, path_pattern
+from chrys.service.approval.baselines import Evidence, Rule, path_pattern
 from chrys.service.session.sub_agent_transcript import complete_kernel_messages
 from chrys.service.workspaces.registry import RegistrySnapshot
 
@@ -71,7 +71,8 @@ with call (a supplied evidence ID), selector (a literal relative path or direct-
 duration and quote. Choose duration by these criteria:
 - inferred: an approved call suggests a useful repeatable operation. One approval button click,
   judge approval, or native auto-approval is enough evidence to propose its exact path, even with
-  no preference wording. Repeated compatible decisions can support a direct-child suffix selector.
+  no preference wording. Only independent human approvals on different targets, or an explicit
+  standing instruction naming the selector and operation, can support a direct-child suffix.
   Set quote to null when the evidence is the decision alone.
 - session: the user limited repeat approvals to this session. Quote the restriction.
 - ongoing: the user explicitly requested a standing preference. Quote their exact words.
@@ -85,7 +86,7 @@ Use [] when there are no suitable candidates."""
 @dataclass(frozen=True)
 class Example:
     id: str
-    turn: int
+    turn: int | str
     query: str
     root: str
     workspace: str
@@ -94,6 +95,9 @@ class Example:
     source: str
     session_id: str | None = None
     session_only: bool = False
+
+    user_message_refs: tuple[str, ...] = ()
+    context: str = "legacy"
 
     def session_withdrawal(self) -> Rule:
         if self.session_id is None or not self.session_only or self.source != "negative":
@@ -235,6 +239,7 @@ def read_examples(
     resolutions = _resolutions(folder, session)
     query = ""
     turn = -1
+    refs: tuple[str, ...] = ()
     legacy_scope = None
     result: list[Example] = []
     turn_calls: list[Example] = []
@@ -247,16 +252,31 @@ def read_examples(
             kind = message["additional_properties"][HistoryMarkerKind.KEY]
             if kind not in {HistoryMarkerKind.TURN, HistoryMarkerKind.INTERRUPTED}:
                 turn_calls.clear()
-            turn = index
-            query = ""
+            if kind != HistoryMarkerKind.INTERRUPTED:
+                turn = index
+                query = ""
+                refs = ()
             continue
         contents = accessor.contents(message)
         if accessor.role(message) == "user":
-            query = "\n".join(c["text"] for c in contents if c.get("type") == "text" and isinstance(c.get("text"), str))
-            turn = index
+            props = message.get("additional_properties") or {}
+            if props.get(HistoryMarkerKind.CONTINUATION_KEY):
+                continue
+            text = "\n".join(c["text"] for c in contents if c.get("type") == "text" and isinstance(c.get("text"), str))
+            text = props.get(HistoryMarkerKind.TYPED_TEXT_KEY, text)
+            item_ref = read_analytics_item_id(props)
+            injected = props.get(HistoryMarkerKind.INJECTED_KEY)
+            if not injected:
+                turn = index
+                query = ""
+                refs = ()
+            query = "\n".join(part for part in (query, text) if part)
+            if item_ref:
+                refs = (*refs, item_ref)
             # A following correction counts even if the agent makes no further tool call.
-            result.extend(_withdrawn_calls(query, turn_calls, turn))
-            turn_calls.clear()
+            result.extend(_withdrawn_calls(text, turn_calls, index))
+            if not injected:
+                turn_calls.clear()
             continue
         if index not in responses:
             continue
@@ -328,6 +348,7 @@ def read_examples(
                 normalized_session_id(session),
                 bool(_SESSION_SCOPE.search(query))
                 or (action.get("baseline_scope") == "session" and not _WORKSPACE_SCOPE.search(query)),
+                refs,
             )
             result.append(example)
             turn_calls.append(example)
@@ -337,14 +358,16 @@ def read_examples(
 def slices(examples: Iterable[Example], anchors: str) -> Iterable[list[Example]]:
     if anchors not in {"query", "call", "both"}:
         raise ValueError("Unknown anchor mode")
-    groups: dict[tuple[int, str, str], list[Example]] = {}
+    groups: dict[tuple[int | str, str, str, str, tuple[str, ...]], list[Example]] = {}
     for item in examples:
         if item.source in {"negative", "baseline"}:
             continue
         by_query = bool(_PREFERENCE.search(item.query)) or item.session_only
         by_call = item.source in _APPROVED
         if (anchors != "call" and by_query) or (anchors != "query" and by_call):
-            groups.setdefault((item.turn, item.root, item.workspace), []).append(item)
+            groups.setdefault((item.turn, item.root, item.workspace, item.query, item.user_message_refs), []).append(
+                item
+            )
     return groups.values()
 
 
@@ -390,10 +413,42 @@ async def _extract_batch(batch: list[Example], extract: Callable[[str], Awaitabl
             payload["format_feedback"] = "Return only a JSON array with call, selector, duration and optional quote."
 
 
-async def learn(examples: list[Example], anchors: str, extract: Callable[[str], Awaitable[str]]) -> list[Rule]:
-    rules: dict[str, Rule] = {}
+# Recognize an unconditional standing grant for this operation and literal selector.
+# Full-message matching prevents a quoted phrase or a trailing exception from widening a rule.
+_ACTION_WORDS = {
+    "file.edit": ("编辑|修改", "edit(?:ing)?|modify(?:ing)?"),
+    "file.overwrite": ("覆盖|覆写", "overwrit(?:e|ing)"),
+    "file.create": ("创建|新建", "creat(?:e|ing)"),
+    "file.append": ("追加", "append(?:ing)?(?: to)?"),
+}
+
+
+def _standing_grant(item: Example, selector: str, quote: str) -> bool:
+    if not quote or quote.strip() != item.query.strip():
+        return False
+    zh, en = _ACTION_WORDS[item.operation]
+    target = r"`?" + re.escape(selector) + r"`?"
+    zh_grant = rf"(?:以后|今后|每次|总是)(?:都)?(?:允许|可以)(?:直接)?(?:{zh})\s*{target}"
+    en_grant = rf"(?:always allow|from now on[,]? (?:allow|you (?:may|can))) (?:{en}) {target}"
+    return re.fullmatch(rf"(?:{zh_grant}|{en_grant})[。.!！]?", quote.strip(), re.IGNORECASE) is not None
+
+
+def _has_negative(rule: Rule, examples: list[Example]) -> bool:
+    return any(
+        x.source == "negative"
+        and (not x.session_only or (rule.session_id is not None and x.session_id == rule.session_id))
+        and x.root == rule.root
+        and x.workspace == rule.workspace
+        and rule.matches(x.operation, x.path)
+        for x in examples
+    )
+
+
+async def learn(
+    examples: list[Example], anchors: str, extract: Callable[[str], Awaitable[str]], *, previous: Iterable[Rule] = ()
+) -> list[Rule]:
+    suggestions: list[tuple[Rule, str]] = []
     for group in slices(examples, anchors):
-        # Truncation could hide a constraint; a one-off approval cannot be reused.
         if len(group[0].query) > 8000 or _ONE_TIME.search(_SESSION_SCOPE.sub(" ", group[0].query)):
             continue
         for start in range(0, len(group), 20):
@@ -401,19 +456,10 @@ async def learn(examples: list[Example], anchors: str, extract: Callable[[str], 
             by_id = {x.id: x for x in batch}
             for row in await _extract_batch(batch, extract):
                 item = by_id.get(row["call"])
-                if item is None or row.get("duration") not in ("ongoing", "session", "inferred"):
+                if item is None or row["duration"] == "once" or item.context == "missing":
                     continue
-                quote = row.get("quote")
-                if quote is not None and (not isinstance(quote, str) or quote not in item.query):
-                    continue
-                if not quote and (row["duration"] in {"ongoing", "session"} or item.source not in _APPROVED):
-                    continue
-                if item.source not in _APPROVED and not (
-                    _PREFERENCE.search(quote or "") or _SESSION_SCOPE.search(quote or "")
-                ):
-                    continue
-                local = item.session_only or row["duration"] == "session"
-                if local and not item.session_id:
+                quote = row.get("quote") or ""
+                if not isinstance(quote, str) or quote not in item.query:
                     continue
                 selector = row["selector"]
                 try:
@@ -422,29 +468,76 @@ async def learn(examples: list[Example], anchors: str, extract: Callable[[str], 
                     continue
                 if not re.fullmatch(pattern, item.path):
                     continue
-                rule = Rule(
+                explicit = row["duration"] == "ongoing" and _standing_grant(item, selector, quote)
+                if not quote and row["duration"] in {"ongoing", "session"}:
+                    continue
+                if item.source not in _APPROVED and not explicit:
+                    continue
+                local = item.session_only or row["duration"] == "session"
+                if local and not item.session_id:
+                    continue
+                evidence = Evidence(
+                    item.id,
+                    item.source if item.source in {"auto", "user", "judge"} else "unknown",
+                    "ongoing" if explicit else "inferred",
+                    item.user_message_refs,
+                    item.path,
+                    "explicit_selector" if explicit and "*" in selector else "none",
+                    item.context,
+                    quote if explicit else "",
+                )
+                exact = Rule(
                     item.root,
                     item.workspace,
                     item.operation,
-                    selector,
-                    pattern,
+                    item.path,
+                    path_pattern(item.path),
                     "candidate",
                     (item.id,),
                     item.session_id if local else None,
+                    (evidence,),
                 )
-                if any(
-                    x.source == "negative"
-                    and (not x.session_only or (rule.session_id is not None and x.session_id == rule.session_id))
-                    and x.root == rule.root
-                    and x.workspace == rule.workspace
-                    and rule.matches(x.operation, x.path)
-                    for x in examples
-                ):
-                    continue
-                if previous := rules.get(rule.id):
-                    rule = replace(
-                        rule,
-                        evidence=tuple(dict.fromkeys((*previous.evidence, item.id)))[-64:],
-                    )
-                rules[rule.id] = rule
+                if not _has_negative(exact, examples):
+                    suggestions.append((exact, selector))
+
+    # Only human decisions from the same scope with a recorded context and original
+    # identity count. A legacy call, duplicate anchor or copied transcript cannot add a vote.
+    manual: dict[tuple[str, str, str, str | None], dict[str, Evidence]] = {}
+    for rule in [*previous, *(rule for rule, _ in suggestions)]:
+        if rule.state == "revoked":
+            continue
+        scope = rule.root, rule.workspace, rule.operation, rule.session_id
+        for e in rule.details:
+            if e.decision_source == "user" and e.context == "recorded" and e.path:
+                manual.setdefault(scope, {})[e.id] = e
+
+    rules: dict[str, Rule] = {}
+    for exact, selector in suggestions:
+        rule = exact
+        if "*" in selector:
+            wide = replace(exact, selector=selector, pattern=path_pattern(selector))
+            if exact.details[0].generalization == "explicit_selector":
+                rule = wide
+            else:
+                pool = manual.get((exact.root, exact.workspace, exact.operation, exact.session_id), {})
+                witnesses: dict[str, Evidence] = {}
+                for e in pool.values():
+                    if wide.matches(exact.operation, e.path):
+                        witnesses.setdefault(e.path, e)
+                    if len(witnesses) == 2:
+                        evidence = {x.id: x for x in (*exact.details, *witnesses.values())}
+                        rule = replace(
+                            wide,
+                            evidence=tuple(evidence),
+                            details=tuple(
+                                replace(x, generalization="independent_user_approvals")
+                                if x.id in {w.id for w in witnesses.values()}
+                                else x
+                                for x in evidence.values()
+                            ),
+                        )
+                        break
+        if _has_negative(rule, examples):
+            continue
+        rules[rule.id] = rule.merge(rules[rule.id]) if rule.id in rules else rule
     return list(rules.values())

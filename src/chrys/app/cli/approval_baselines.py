@@ -78,7 +78,7 @@ async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespac
             )
             return response.text or ""
 
-        rules = await learn(examples, args.anchors, extract)
+        rules = await learn(examples, args.anchors, extract, previous=store.load())
     negatives = [x for x in examples if x.source == "negative"]
     conflicts = tuple((x.root, x.workspace, x.operation, x.path) for x in negatives if not x.session_only)
     withdrawals = tuple(x.session_withdrawal() for x in negatives if x.session_only)
@@ -100,6 +100,9 @@ def main(argv: list[str]) -> int:
         target = sub.add_mutually_exclusive_group()
         target.add_argument("--session", help="Apply this decision only to the selected saved session")
         if action == "activate":
+            sub.add_argument(
+                "--selector", help="Explicitly authorize a direct-child suffix covering this exact candidate"
+            )
             target.add_argument(
                 "--workspace", help="Bind a legacy rule to a workspace by name or ID when activating it"
             )
@@ -123,11 +126,22 @@ def main(argv: list[str]) -> int:
             workspace = None
             if args.workspace is not None:
                 workspace, _ = resolve_workspace_selector(args.workspace)
-            store.update([], activate=args.id, bind_workspace=workspace, session_id=session)
+            store.update([], activate=args.id, bind_workspace=workspace, session_id=session, selector=args.selector)
         else:
             sys.stdout.write(
                 json.dumps(
-                    [{"id": r.id, "scope": r.scope, **asdict(r)} for r in store.load()], ensure_ascii=True, indent=2
+                    [
+                        {
+                            "id": r.id,
+                            "scope": r.scope,
+                            **asdict(r),
+                            "inference_types": r.inference_types,
+                            "details": [asdict(e) for e in r.review_evidence()],
+                        }
+                        for r in store.load()
+                    ],
+                    ensure_ascii=True,
+                    indent=2,
                 )
                 + "\n"
             )

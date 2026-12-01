@@ -44,6 +44,31 @@ def path_pattern(selector: str) -> str:
 
 
 @dataclass(frozen=True)
+class Evidence:
+    id: str
+    decision_source: str = "unknown"
+    inference_type: str = "unknown"
+    user_message_refs: tuple[str, ...] = ()
+    path: str = ""
+    generalization: str = "none"
+    context: str = "unknown"
+    quote: str = ""
+
+    def __post_init__(self) -> None:
+        if (
+            self.decision_source not in {"user", "judge", "auto", "unknown"}
+            or self.inference_type not in {"ongoing", "inferred", "unknown"}
+            or self.generalization not in {"none", "explicit_selector", "independent_user_approvals"}
+            or self.context not in {"recorded", "legacy", "missing", "unknown"}
+            or not isinstance(self.user_message_refs, (list, tuple))
+            or not all(isinstance(ref, str) for ref in self.user_message_refs)
+            or not isinstance(self.quote, str)
+        ):
+            raise ValueError("Invalid approval evidence")
+        object.__setattr__(self, "user_message_refs", tuple(self.user_message_refs))
+
+
+@dataclass(frozen=True)
 class Rule:
     root: str
     workspace: str
@@ -53,6 +78,31 @@ class Rule:
     state: Literal["active", "candidate", "revoked"]
     evidence: tuple[str, ...]
     session_id: str | None = None
+
+    details: tuple[Evidence, ...] = ()
+    user_selected_scope: bool = False
+
+    @property
+    def inference_types(self) -> list[str]:
+        return sorted({item.inference_type for item in self.review_evidence()})
+
+    def review_evidence(self) -> list[Evidence]:
+        by_id = {item.id: item for item in self.details}
+        return [by_id.get(key, Evidence(key)) for key in self.evidence]
+
+    def merge(self, previous: Rule) -> Rule:
+        ids = tuple(dict.fromkeys((*previous.evidence, *self.evidence)))[-64:]
+        details = {item.id: item for item in previous.details}
+        for item in self.details:
+            old = details.get(item.id)
+            if old is None or old.generalization == "none" or item.generalization != "none":
+                details[item.id] = item
+        return replace(
+            self,
+            evidence=ids,
+            details=tuple(details[key] for key in ids if key in details),
+            user_selected_scope=self.user_selected_scope or previous.user_selected_scope,
+        )
 
     @property
     def scope(self) -> str:
@@ -83,6 +133,8 @@ class Rule:
             or self.operation not in OPERATIONS
             or self.pattern != path_pattern(self.selector)
             or self.state not in {"active", "candidate", "revoked"}
+            or not isinstance(self.user_selected_scope, bool)
+            or any(not isinstance(item, Evidence) or item.id not in self.evidence for item in self.details)
             or not self.evidence
             or not isinstance(self.evidence, (tuple, list))
             or not all(isinstance(e, str) for e in self.evidence)
@@ -121,7 +173,11 @@ class BaselineStore:
                 raise ValueError("Malformed baseline counterexample")
             root, workspace, operation, path = sample
             conflicts.add((root, workspace, operation, path))
-        return [Rule(**row) for row in rows], conflicts
+        rules = []
+        for row in rows:
+            details = tuple(Evidence(**entry) for entry in row.pop("details", ()))
+            rules.append(Rule(**row, details=details))
+        return rules, conflicts
 
     def load(self) -> list[Rule]:
         rules, _ = self._read()
@@ -163,6 +219,7 @@ class BaselineStore:
         *,
         revoke: str | None = None,
         activate: str | None = None,
+        selector: str | None = None,
         bind_workspace: Workspace | None = None,
         session_id: str | None = None,
         session_withdrawals: tuple[Rule, ...] = (),
@@ -206,10 +263,22 @@ class BaselineStore:
                                 f"Target rule was revoked. Inspect {previous.id} before activating it directly"
                             )
                         if previous:
-                            scoped = replace(
-                                scoped, evidence=tuple(dict.fromkeys((*previous.evidence, *scoped.evidence)))[-64:]
-                            )
+                            scoped = scoped.merge(previous)
                         rule = scoped
+                if selector is not None and selector != rule.selector:
+                    pattern = path_pattern(selector)
+                    if not activate or "*" in rule.selector or not re.fullmatch(pattern, rule.selector):
+                        raise ValueError("Choose a selector covering the selected exact path")
+                    wider = replace(rule, selector=selector, pattern=pattern, user_selected_scope=True)
+                    if any(
+                        root == wider.root and ws == wider.workspace and wider.matches(op, path)
+                        for root, ws, op, path in history
+                    ):
+                        raise ValueError("Selected scope includes a recorded counterexample")
+                    previous = rules.get(wider.id)
+                    if previous is not None and previous.state == "revoked":
+                        raise ValueError("Inspect and activate the previously revoked rule directly")
+                    rule = wider.merge(previous) if previous else wider
                 rules[rule.id] = replace(rule, state="active" if activate else "revoked")
             for rule in additions:
                 if any(
@@ -220,9 +289,7 @@ class BaselineStore:
                 previous = rules.get(rule.id)
                 if previous:
                     state = previous.state if previous.state in {"active", "revoked"} else rule.state
-                    rule = replace(
-                        rule, state=state, evidence=tuple(dict.fromkeys((*previous.evidence, *rule.evidence)))[-64:]
-                    )
+                    rule = replace(rule.merge(previous), state=state)
                 rules[rule.id] = rule
             for key, rule in rules.items():
                 if rule.state == "active" and any(
@@ -237,13 +304,16 @@ class BaselineStore:
                 if previous:
                     if set(withdrawal.evidence).issubset(previous.evidence):
                         continue  # Replaying this event must respect a subsequent manual activation.
-                    withdrawal = replace(
-                        withdrawal, evidence=tuple(dict.fromkeys((*previous.evidence, *withdrawal.evidence)))[-64:]
-                    )
+                    withdrawal = withdrawal.merge(previous)
                 rules[withdrawal.id] = withdrawal
             # Older readers must fail closed when a session exception exists.
             scoped_format = any(rule.session_id is not None for rule in rules.values())
             rows = [asdict(rule) for rule in rules.values()]
+            for row in rows:
+                if not row["details"]:
+                    del row["details"]
+                if not row["user_selected_scope"]:
+                    del row["user_selected_scope"]
             if not scoped_format:
                 for row in rows:
                     del row["session_id"]
