@@ -53,6 +53,10 @@ class Evidence:
     generalization: str = "none"
     context: str = "unknown"
     quote: str = ""
+    origin_session_id: str | None = None
+    turn_id: str | None = None
+    workspace: str | None = None
+    session_scope: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -90,17 +94,44 @@ class Rule:
         by_id = {item.id: item for item in self.details}
         return [by_id.get(key, Evidence(key)) for key in self.evidence]
 
+    @property
+    def generalization(self) -> list[str]:
+        if "*" not in self.selector:
+            return ["none"]
+        reasons = {e.generalization for e in self.details if e.generalization != "none"}
+        if self.user_selected_scope:
+            reasons.add("user_selected")
+        return sorted(reasons or {"unknown"})
+
     def merge(self, previous: Rule) -> Rule:
-        ids = tuple(dict.fromkeys((*previous.evidence, *self.evidence)))[-64:]
+        ids = dict.fromkeys((*previous.evidence, *self.evidence))
         details = {item.id: item for item in previous.details}
         for item in self.details:
             old = details.get(item.id)
-            if old is None or old.generalization == "none" or item.generalization != "none":
-                details[item.id] = item
+            if old is not None:
+                if old.inference_type == "ongoing" and item.inference_type != "ongoing":
+                    continue
+                if old.generalization != "none" and item.generalization == "none":
+                    item = replace(item, generalization=old.generalization)
+            details[item.id] = item
+        # Keep the explanation for a wildcard even when the history limit is reached.
+        protected: list[str] = []
+        paths: set[str] = set()
+        has_explicit = False
+        for e in details.values():
+            if e.generalization == "explicit_selector" and not has_explicit:
+                protected.append(e.id)
+                has_explicit = True
+            if e.generalization == "independent_user_approvals" and len(paths) < 2 and e.path not in paths:
+                protected.append(e.id)
+                paths.add(e.path)
+        tail = [key for key in ids if key not in protected]
+        keep = set(protected + tail[-(64 - len(protected)) :])
+        kept = tuple(key for key in ids if key in keep)
         return replace(
             self,
-            evidence=ids,
-            details=tuple(details[key] for key in ids if key in details),
+            evidence=kept,
+            details=tuple(details[key] for key in kept if key in details),
             user_selected_scope=self.user_selected_scope or previous.user_selected_scope,
         )
 
@@ -157,12 +188,12 @@ class BaselineStore:
         if len(blob) > _MAX_BYTES:
             raise ValueError("Baseline file too large")
         doc = json.loads(blob)
-        if not isinstance(doc, dict) or doc.get("version") not in (1, 2):
+        if not isinstance(doc, dict) or doc.get("version") not in (1, 2, 3):
             raise ValueError("Unknown baseline format")
         rows = doc.get("rules")
         if not isinstance(rows, list) or len(rows) > MAX_RULES:
             raise ValueError("Invalid baseline list")
-        if not all(isinstance(row, dict) and ("session_id" in row) == (doc["version"] == 2) for row in rows):
+        if not all(isinstance(row, dict) and ("session_id" in row) == (doc["version"] >= 2) for row in rows):
             raise ValueError("Invalid baseline scope fields")
         samples = doc.get("counterexamples", [])
         if not isinstance(samples, list) or len(samples) > MAX_RULES:
@@ -307,7 +338,8 @@ class BaselineStore:
                     withdrawal = withdrawal.merge(previous)
                 rules[withdrawal.id] = withdrawal
             # Older readers must fail closed when a session exception exists.
-            scoped_format = any(rule.session_id is not None for rule in rules.values())
+            with_details = any(rule.details or rule.user_selected_scope for rule in rules.values())
+            scoped_format = with_details or any(rule.session_id is not None for rule in rules.values())
             rows = [asdict(rule) for rule in rules.values()]
             for row in rows:
                 if not row["details"]:
@@ -318,7 +350,11 @@ class BaselineStore:
                 for row in rows:
                     del row["session_id"]
             data = json.dumps(
-                {"version": 2 if scoped_format else 1, "rules": rows, "counterexamples": sorted(history)},
+                {
+                    "version": 3 if with_details else 2 if scoped_format else 1,
+                    "rules": rows,
+                    "counterexamples": sorted(history),
+                },
                 indent=2,
             ).encode()
             if len(data) > _MAX_BYTES or max(len(rules), len(history)) > MAX_RULES:

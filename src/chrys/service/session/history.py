@@ -1569,7 +1569,7 @@ class SessionHistoryManager:
                 approval["call_id"] = decision["call_id"]
             if decision.get("reason"):
                 approval["reason"] = decision["reason"]
-            for key in ("baseline_ids", "baseline_action", "arguments_modified"):
+            for key in ("baseline_ids", "baseline_action", "arguments_modified", "authorization"):
                 if decision.get(key):
                     approval[key] = decision[key]
             if decision.get("grant_ids"):

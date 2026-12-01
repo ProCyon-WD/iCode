@@ -14,10 +14,12 @@ import pytest
 
 from chrys.app.cli.approval_baselines import _learn
 from chrys.foundation.config.settings import resolve_sessions_dir
+from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.platform.files import atomic_write_owner_only_text
+from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
 from chrys.kernel import Content, Message
-from chrys.service.approval.baseline_learning import read_examples
+from chrys.service.approval.baseline_learning import learn, read_examples
 from chrys.service.approval.baselines import BaselineStore, Rule, path_pattern
 from chrys.service.context.providers.history import CompressibleHistoryProvider
 from chrys.service.session.history import SessionHistoryManager, stamp_history_item_ids
@@ -314,3 +316,48 @@ async def test_rejection_after_a_session_pause_stays_local(session, tmp_path):
     await _replay(config, folder, history)
     assert not store.matching(rule.root, rule.workspace, rule.operation, rule.selector, _SESSION)
     assert store.matching(rule.root, rule.workspace, rule.operation, rule.selector, "000000000001") == (rule.id,)
+
+
+async def test_legacy_injected_continuation_preserves_once(session, tmp_path):
+    _, folder, history, model = session
+    history.messages.extend(
+        [
+            Message("user", ["仅本次修改"]),
+            Message("user", ["继续"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True}),
+            _call(tmp_path, "doc.md", "one", "auto_approved"),
+        ]
+    )
+    _save(folder, history)
+    rows = read_examples(folder)
+    assert rows[0].query == "仅本次修改\n继续"
+    assert await learn(rows, "both", model) == []
+    model.assert_not_awaited()
+
+
+async def test_missing_reference_and_future_record_version_do_not_learn_from_summary(session, tmp_path):
+    _, folder, history, model = session
+    operation = new_analytics_id()
+    call = _call(tmp_path, "doc.md", operation, "auto_approved")
+    approval = call.contents[0].additional_properties["_approval"]
+    record = {
+        "schema_version": 1,
+        "origin_evidence_id": operation,
+        "origin_session_id": _SESSION,
+        "turn_id": new_analytics_id(),
+        "call_id": operation,
+        "decision_source": "judge",
+        "decision": "approved",
+        "arguments_modified": False,
+        "user_message_refs": [new_analytics_id()],
+        "approved_action": json.loads(approval["baseline_action"]),
+    }
+    history.messages.extend([Message("user", ["以后允许直接修改 *.md"]), call])
+    approval["authorization"] = json.dumps(record)
+    _save(folder, history)
+    rows = read_examples(folder)
+    assert [(e.context, e.query) for e in rows] == [("missing", "")]
+    assert await learn(rows, "both", model) == []
+    model.assert_not_awaited()
+    approval["authorization"] = json.dumps({**record, "schema_version": 99})
+    _save(folder, history)
+    assert read_examples(folder) == []

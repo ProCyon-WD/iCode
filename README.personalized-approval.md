@@ -58,3 +58,15 @@ uv run pytest -n0 -q tests/service/approval/test_personalized_baselines.py
 ```
 
 [审批模式与个性化基线](docs/zh-Hans/guides/configuration/approval.md#个性化审批基线) · [查找已保存的会话](docs/zh-Hans/guides/daily-use/sessions.md)
+
+### 审阅候选证据
+
+`approval baseline list` 中的 `details` 逐条显示批准来源、原始会话、用户消息引用和实际路径。`inference_types` 区分用户明确表达的持续偏好（`ongoing`）和从已批准调用推断的候选（`inferred`）。历史记录无法证明来源时显示 `unknown`。
+
+一次人工、判官或原生策略批准都可以产生精确路径候选。模型推荐 `docs/*.md` 时，学习器会核对用户是否明确授权了这个操作和范围，或同一作用域内是否已有针对两个不同匹配文件的独立人工批准。`generalization` 和证据 ID 可以用来核对原因。证据不足时只保留实际文件。用户可以自行选择范围并激活，例如：
+
+```sh
+uv run icode approval baseline activate RULE_ID --selector 'docs/*.md'
+```
+
+新审批在原调用中记录逻辑轮次、原始证据 ID 和当时已送达模型的用户消息引用。压缩和 fork 保留这些引用。缺少必要原文时跳过学习；旧格式会话仍支持有限提取。保存审阅元数据后基线文件使用版本 3。版本 1 和 2 的规则继续保留原 ID、作用域和状态。

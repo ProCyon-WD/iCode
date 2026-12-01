@@ -63,6 +63,8 @@ async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespac
     examples = read_examples(
         folder, selected=selected, registry=WorkspaceRegistry(config_dir / "workspaces.json").snapshot()
     )
+    if missing := sum(e.context == "missing" for e in examples):
+        sys.stdout.write(f"Skipped {missing} approval record(s) with unavailable original user guidance.\n")
     if not examples:
         sys.stdout.write("No supported approval evidence in this session.\n")
         return 0
@@ -79,7 +81,7 @@ async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespac
             return response.text or ""
 
         rules = await learn(examples, args.anchors, extract, previous=store.load())
-    negatives = [x for x in examples if x.source == "negative"]
+    negatives = [x for x in examples if x.source == "negative" and x.context != "missing"]
     conflicts = tuple((x.root, x.workspace, x.operation, x.path) for x in negatives if not x.session_only)
     withdrawals = tuple(x.session_withdrawal() for x in negatives if x.session_only)
     if rules or negatives:
@@ -136,6 +138,7 @@ def main(argv: list[str]) -> int:
                             "scope": r.scope,
                             **asdict(r),
                             "inference_types": r.inference_types,
+                            "generalization": r.generalization,
                             "details": [asdict(e) for e in r.review_evidence()],
                         }
                         for r in store.load()

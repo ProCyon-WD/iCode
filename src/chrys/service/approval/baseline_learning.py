@@ -12,8 +12,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.foundation.models.workspace import same_directory
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
+from chrys.foundation.trajectory.ids import is_valid_analytics_id
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY, read_analytics_item_id
 from chrys.foundation.util.session_ids import normalized_session_id, session_id_key, session_short_id
 from chrys.kernel.exchanges import DictAccessor, iter_exchanges
@@ -40,7 +40,7 @@ _SESSION_SCOPE = re.compile(
     re.IGNORECASE,
 )
 _ONE_TIME = re.compile(
-    r"(?:仅限|只限|就|仅|只)(?:这一次|这次|本次)(?!会话|对话)|仅此一次|\b(?:just this once|only this once|this time only)\b",
+    r"(?:仅限|只限|就|仅|只)(?:这一次|这次|本次)(?!会话|对话)|仅此一次|\b(?:just this once|only this (?:once|time)|this time only|only for this (?:change|call|task)|just for this (?:change|call|task))\b",
     re.IGNORECASE,
 )
 _WORKSPACE_SCOPE = re.compile(
@@ -98,6 +98,7 @@ class Example:
 
     user_message_refs: tuple[str, ...] = ()
     context: str = "legacy"
+    decision_source: str = "unknown"
 
     def session_withdrawal(self) -> Rule:
         if self.session_id is None or not self.session_only or self.source != "negative":
@@ -111,6 +112,18 @@ class Example:
             "revoked",
             (f"{self.id}:negative",),
             self.session_id,
+            (
+                Evidence(
+                    f"{self.id}:negative",
+                    self.decision_source,
+                    user_message_refs=self.user_message_refs,
+                    path=self.path,
+                    context=self.context,
+                    origin_session_id=self.session_id,
+                    workspace=self.workspace,
+                    session_scope=self.session_id,
+                ),
+            ),
         )
 
 
@@ -151,7 +164,7 @@ def _legacy_scope(meta: dict, registry: RegistrySnapshot | None) -> tuple[str, s
     cwd = meta.get("primary_cwd")
     if not isinstance(cwd, str) or not os.path.isabs(cwd):
         return "", ""
-    root = str(Path(cwd).resolve())
+    root = os.path.normpath(cwd)
     recorded = meta.get("workspace_id")
     if isinstance(recorded, str) and recorded:
         return root, recorded
@@ -159,7 +172,9 @@ def _legacy_scope(meta: dict, registry: RegistrySnapshot | None) -> tuple[str, s
         if registry.error is not None:
             raise registry.error
         workspace = registry.session_workspace(meta["session_id"])
-        if workspace is not None and same_directory(root, workspace.primary_cwd, realpath_fallback=True):
+        if workspace is not None and os.path.normcase(root) == os.path.normcase(
+            os.path.normpath(workspace.primary_cwd)
+        ):
             return root, workspace.id
     return root, ""
 
@@ -181,7 +196,9 @@ def _original_messages(state: dict) -> list[dict]:
     return originals
 
 
-def _withdrawn_calls(query: str, calls: list[Example], turn: int) -> list[Example]:
+def _withdrawn_calls(
+    query: str, calls: list[Example], turn: int, *, message_id: str | None, session: str
+) -> list[Example]:
     """Resolve explicit file references first. A bare back-reference needs one possible action."""
     if not calls or len(query) > 8000:
         return []
@@ -216,15 +233,93 @@ def _withdrawn_calls(query: str, calls: list[Example], turn: int) -> list[Exampl
         return [
             replace(
                 call,
-                id=f"{call.id}:correction:{turn}",
+                id=f"{call.id}:correction:{message_id or turn}",
+                user_message_refs=(message_id,) if message_id else (),
+                session_id=normalized_session_id(session),
                 turn=turn,
                 query=query,
                 source="negative",
+                decision_source="user",
                 session_only=local or (call.session_only and not shared),
             )
             for call in targets
         ]
     return []
+
+
+def _original_user_text(message: dict) -> str:
+    props = message.get("additional_properties") or {}
+    typed = props.get(HistoryMarkerKind.TYPED_TEXT_KEY)
+    if isinstance(typed, str):
+        return typed
+    return "\n".join(
+        c["text"] for c in message.get("contents", ()) if c.get("type") == "text" and isinstance(c.get("text"), str)
+    )
+
+
+def _recorded_example(raw: object, texts: dict[str, str], opid: str, call_id: object) -> Example | None:
+    """Only recorded authorization facts feed this path. Never retry an unreadable record as legacy."""
+    try:
+        record = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError, RecursionError:
+        return None
+    if not isinstance(record, dict) or record.get("schema_version") != 1:
+        return None
+    origin = record.get("origin_evidence_id")
+    session = record.get("origin_session_id")
+    if (
+        not isinstance(origin, str)
+        or not is_valid_analytics_id(origin)
+        or not isinstance(session, str)
+        or (opid and origin != opid)
+        or (call_id and record.get("call_id") != call_id)
+    ):
+        return None
+    outcome = record.get("decision")
+    if outcome not in {"approved", "rejected"} or not isinstance(record.get("arguments_modified"), bool):
+        return None
+    negative = outcome == "rejected" or record["arguments_modified"]
+    action = record.get("proposed_action" if negative else "approved_action")
+    if not isinstance(action, dict) or action.get("version") != PARSE_VERSION:
+        return None
+    root, ws, operation, path = (action.get(key) for key in ("root", "workspace", "operation", "path"))
+    if not isinstance(root, str) or not os.path.isabs(root) or not isinstance(ws, str) or operation not in OPERATIONS:
+        return None
+    if not isinstance(path, str) or "*" in path:
+        return None
+    try:
+        path_pattern(path)
+    except ValueError:
+        return None
+    turn = record.get("turn_id")
+    raw_refs = record.get("user_message_refs")
+    refs = tuple(ref for ref in raw_refs if isinstance(ref, str)) if isinstance(raw_refs, list) else ()
+    complete = (
+        isinstance(turn, str)
+        and is_valid_analytics_id(turn)
+        and bool(refs)
+        and isinstance(raw_refs, list)
+        and len(refs) == len(raw_refs)
+        and all(texts.get(ref) for ref in refs)
+    )
+    query = "\n".join(texts[ref] for ref in refs) if complete else ""
+    source = record.get("decision_source")
+    return Example(
+        origin,
+        turn if isinstance(turn, str) else origin,
+        query,
+        root,
+        ws,
+        operation,
+        path,
+        "negative" if negative else source if source in {"user", "judge", "auto"} else "approved",
+        normalized_session_id(session),
+        bool(_SESSION_SCOPE.search(query))
+        or (action.get("baseline_scope") == "session" and not _WORKSPACE_SCOPE.search(query)),
+        refs,
+        "recorded" if complete else "missing",
+        source if source in {"auto", "user", "judge"} else "unknown",
+    )
 
 
 def read_examples(
@@ -246,6 +341,14 @@ def read_examples(
     seen_operations: set[str] = set()
     messages = _original_messages(envelope["state"])
     accessor = DictAccessor()
+    texts = {
+        item_id: _original_user_text(msg)
+        for msg in messages
+        if accessor.role(msg) == "user"
+        and not accessor.has_marker(msg)
+        and not (msg.get("additional_properties") or {}).get(HistoryMarkerKind.CONTINUATION_KEY)
+        and (item_id := read_analytics_item_id(msg.get("additional_properties")))
+    }
     responses = {i for exchange in iter_exchanges(messages, accessor) for i in exchange.response_indices}
     for index, message in enumerate(messages):
         if accessor.has_marker(message):
@@ -262,8 +365,7 @@ def read_examples(
             props = message.get("additional_properties") or {}
             if props.get(HistoryMarkerKind.CONTINUATION_KEY):
                 continue
-            text = "\n".join(c["text"] for c in contents if c.get("type") == "text" and isinstance(c.get("text"), str))
-            text = props.get(HistoryMarkerKind.TYPED_TEXT_KEY, text)
+            text = _original_user_text(message)
             item_ref = read_analytics_item_id(props)
             injected = props.get(HistoryMarkerKind.INJECTED_KEY)
             if not injected:
@@ -274,7 +376,7 @@ def read_examples(
             if item_ref:
                 refs = (*refs, item_ref)
             # A following correction counts even if the agent makes no further tool call.
-            result.extend(_withdrawn_calls(text, turn_calls, index))
+            result.extend(_withdrawn_calls(text, turn_calls, index, message_id=item_ref, session=session))
             if not injected:
                 turn_calls.clear()
             continue
@@ -286,6 +388,20 @@ def read_examples(
             props = content.get("additional_properties", {})
             approval = props.get("_approval", {})
             opid = props.get(OPERATION_ID_KEY, "")
+            if approval.get("status") in {"reuse_approved", "bypass_approved"}:
+                continue
+            if "authorization" in approval and approval.get("status") != "baseline_approved":
+                example = _recorded_example(approval["authorization"], texts, opid, content.get("call_id"))
+                if example is None or example.id in seen_operations:
+                    continue
+                seen_operations.add(example.id)
+                result.append(example)
+                turn_calls.append(example)
+                continue
+            # A fork's old calls lack a portable origin. Only a locally resolved request
+            # proves that an approval was made here. The parent's evidence is available there.
+            if meta.get("parent_session_id") and opid not in resolutions:
+                continue
             source = _source(approval, resolutions.get(opid, {}))
             if source == "ignore":
                 continue
@@ -360,7 +476,7 @@ def slices(examples: Iterable[Example], anchors: str) -> Iterable[list[Example]]
         raise ValueError("Unknown anchor mode")
     groups: dict[tuple[int | str, str, str, str, tuple[str, ...]], list[Example]] = {}
     for item in examples:
-        if item.source in {"negative", "baseline"}:
+        if item.context == "missing" or item.source in {"negative", "baseline"}:
             continue
         by_query = bool(_PREFERENCE.search(item.query)) or item.session_only
         by_call = item.source in _APPROVED
@@ -424,13 +540,13 @@ _ACTION_WORDS = {
 
 
 def _standing_grant(item: Example, selector: str, quote: str) -> bool:
-    if not quote or quote.strip() != item.query.strip():
+    if not quote or selector not in quote or quote.strip() != item.query.strip():
         return False
     zh, en = _ACTION_WORDS[item.operation]
     target = r"`?" + re.escape(selector) + r"`?"
     zh_grant = rf"(?:以后|今后|每次|总是)(?:都)?(?:允许|可以)(?:直接)?(?:{zh})\s*{target}"
     en_grant = rf"(?:always allow|from now on[,]? (?:allow|you (?:may|can))) (?:{en}) {target}"
-    return re.fullmatch(rf"(?:{zh_grant}|{en_grant})[。.!！]?", quote.strip(), re.IGNORECASE) is not None
+    return re.fullmatch(rf"(?:{zh_grant}|{en_grant})[。.!\uff01]?", quote.strip(), re.IGNORECASE) is not None
 
 
 def _has_negative(rule: Rule, examples: list[Example]) -> bool:
@@ -442,6 +558,24 @@ def _has_negative(rule: Rule, examples: list[Example]) -> bool:
         and rule.matches(x.operation, x.path)
         for x in examples
     )
+
+
+def _recommended_selector(exact: Rule, selector: str, manual: Iterable[Evidence]) -> Rule:
+    if "*" not in selector:
+        return exact
+    wide = replace(exact, selector=selector, pattern=path_pattern(selector))
+    if exact.details[0].generalization == "explicit_selector":
+        return wide
+    witnesses: dict[str, Evidence] = {}
+    for e in manual:
+        if wide.matches(exact.operation, e.path):
+            witnesses.setdefault(e.path, e)
+        if len(witnesses) == 2:
+            details = {e.id: e for e in exact.details}
+            for witness in witnesses.values():
+                details[witness.id] = replace(witness, generalization="independent_user_approvals")
+            return replace(wide, evidence=tuple(details), details=tuple(details.values()))
+    return exact
 
 
 async def learn(
@@ -456,7 +590,7 @@ async def learn(
             by_id = {x.id: x for x in batch}
             for row in await _extract_batch(batch, extract):
                 item = by_id.get(row["call"])
-                if item is None or row["duration"] == "once" or item.context == "missing":
+                if item is None or row["duration"] == "once":
                     continue
                 quote = row.get("quote") or ""
                 if not isinstance(quote, str) or quote not in item.query:
@@ -485,6 +619,10 @@ async def learn(
                     "explicit_selector" if explicit and "*" in selector else "none",
                     item.context,
                     quote if explicit else "",
+                    origin_session_id=item.session_id,
+                    turn_id=item.turn if isinstance(item.turn, str) else None,
+                    workspace=item.workspace,
+                    session_scope=item.session_id if local else None,
                 )
                 exact = Rule(
                     item.root,
@@ -508,35 +646,19 @@ async def learn(
             continue
         scope = rule.root, rule.workspace, rule.operation, rule.session_id
         for e in rule.details:
-            if e.decision_source == "user" and e.context == "recorded" and e.path:
+            if (
+                e.decision_source == "user"
+                and e.context == "recorded"
+                and e.path
+                and e.workspace == rule.workspace
+                and e.session_scope == rule.session_id
+            ):
                 manual.setdefault(scope, {})[e.id] = e
 
     rules: dict[str, Rule] = {}
     for exact, selector in suggestions:
-        rule = exact
-        if "*" in selector:
-            wide = replace(exact, selector=selector, pattern=path_pattern(selector))
-            if exact.details[0].generalization == "explicit_selector":
-                rule = wide
-            else:
-                pool = manual.get((exact.root, exact.workspace, exact.operation, exact.session_id), {})
-                witnesses: dict[str, Evidence] = {}
-                for e in pool.values():
-                    if wide.matches(exact.operation, e.path):
-                        witnesses.setdefault(e.path, e)
-                    if len(witnesses) == 2:
-                        evidence = {x.id: x for x in (*exact.details, *witnesses.values())}
-                        rule = replace(
-                            wide,
-                            evidence=tuple(evidence),
-                            details=tuple(
-                                replace(x, generalization="independent_user_approvals")
-                                if x.id in {w.id for w in witnesses.values()}
-                                else x
-                                for x in evidence.values()
-                            ),
-                        )
-                        break
+        scope = exact.root, exact.workspace, exact.operation, exact.session_id
+        rule = _recommended_selector(exact, selector, manual.get(scope, {}).values())
         if _has_negative(rule, examples):
             continue
         rules[rule.id] = rule.merge(rules[rule.id]) if rule.id in rules else rule

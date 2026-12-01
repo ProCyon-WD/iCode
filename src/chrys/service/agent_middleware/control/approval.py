@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -34,6 +35,8 @@ from chrys.foundation.tool_kinds import (
 )
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.trajectory.metadata import read_operation_id
 from chrys.foundation.util.once_close import finish_close
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import (
@@ -83,6 +86,11 @@ if TYPE_CHECKING:
     from chrys.service.approval.reuse import Candidate
     from chrys.service.approval.turn_context import TurnContextHolder
     from chrys.service.hooks.manager import HookManager
+
+
+def _args_digest(args: object) -> str:
+    payload = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 def _unanswered(future: asyncio.Future[ApprovalResponse]) -> bool:
@@ -204,6 +212,8 @@ class ApprovalRetrySnapshot:
     """Approval decisions that predate one retryable Agent.run attempt."""
 
     decisions: tuple[dict[str, str], ...]
+    guidance_turn: str | None = None
+    guidance_refs: tuple[str | None, ...] = ()
 
 
 class InvocationPublisher(Protocol):
@@ -260,6 +270,8 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._caller_name = caller_name
         self._decisions: list[dict[str, str]] = []
         self._turn_context = turn_context or TurnContextHolder()
+        self._guidance_turn: str | None = None
+        self._guidance_refs: list[str | None] = []
         self._approval_mode = approval_mode
         self._approval_judge = approval_judge
         self._approval_log_dir = approval_log_dir
@@ -288,6 +300,32 @@ class ApprovalMiddleware(FunctionMiddleware):
     def bind_publisher(self, publisher: InvocationPublisher | None) -> None:
         """Bind future tool callbacks; in-flight approvals retain their publisher."""
         self._publisher = publisher
+
+    def bind_guidance(self, turn_id: str, refs: list[str | None]) -> None:
+        self._guidance_turn = turn_id
+        self._guidance_refs = refs
+
+    def consume_guidance(self, item_id: str | None) -> None:
+        if item_id not in self._guidance_refs:
+            self._guidance_refs.append(item_id)
+
+    def _authorization(
+        self, context: FunctionInvocationContext, action: dict | None, source: str, outcome: str
+    ) -> dict[str, Any]:
+        origin = read_operation_id(context.metadata) or new_analytics_id()
+        return {
+            "schema_version": 1,
+            "origin_evidence_id": origin,
+            "origin_session_id": self._session_id or (self._reuse.session_id if self._reuse else None),
+            "call_id": context.metadata.get("call_id"),
+            "turn_id": self._guidance_turn,
+            "user_message_refs": list(self._guidance_refs),
+            "decision_source": source,
+            "decision": outcome,
+            "proposed_action": action,
+            "approved_action": action if outcome == "approved" else None,
+            "arguments_modified": False,
+        }
 
     def set_user_message(self, text: str) -> None:
         """Store the current user message for inclusion in approval requests."""
@@ -401,8 +439,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                 decision = _decision(
                     request_id="", tool_name=tool_name, status="auto_approved", call_id=call_id, tool_order=tool_order
                 )
-                if self._reuse is not None and (action := self._reuse.action(context)) is not None:
-                    decision["baseline_action"] = json.dumps(self._reuse.observation(action))
+                if self._reuse is not None:
+                    action = self._reuse.action(context)
+                    observed = self._reuse.observation(action) if action else None
+                    if observed is not None:
+                        decision["baseline_action"] = json.dumps(observed)
+                    decision["authorization"] = json.dumps(self._authorization(context, observed, "auto", "approved"))
                 self._decisions.append(decision)
                 await call_next()
                 return
@@ -500,6 +542,11 @@ class ApprovalMiddleware(FunctionMiddleware):
         )
         if reuse is not None and reuse.observation is not None:
             decision["baseline_action"] = json.dumps(reuse.observation)
+        authorization = (
+            self._authorization(context, reuse.observation if reuse else None, "unknown", "pending")
+            if self._reuse is not None
+            else None
+        )
         # Keep this dict in _decisions and mutate it after the approval
         # response so list order stays tied to invocation order, not response
         # arrival order.
@@ -633,6 +680,22 @@ class ApprovalMiddleware(FunctionMiddleware):
             decision["status"] = status
             if modified_args:
                 decision["arguments_modified"] = "true"
+            if authorization is not None:
+                authorization.update(
+                    decision_source="user" if correlation.resolved_by_event else "judge",
+                    decision="approved" if approved else "rejected",
+                    arguments_modified=bool(modified_args),
+                    approved_action=authorization["proposed_action"] if approved else None,
+                )
+                if modified_args and approved and binding is not None:
+                    accepted = {**parsed_args, **modified_args}
+                    action = binding.action(context, arguments=accepted)
+                    authorization.update(
+                        approved_action=binding.observation(action) if action else None,
+                        proposed_args_sha256=_args_digest(parsed_args),
+                        approved_args_sha256=_args_digest(accepted),
+                    )
+                decision["authorization"] = json.dumps(authorization)
             if reason:
                 decision["reason"] = reason
             else:
@@ -775,11 +838,15 @@ class ApprovalMiddleware(FunctionMiddleware):
 
     def snapshot_retry_state(self) -> ApprovalRetrySnapshot:
         """Capture completed decisions that must survive a later retry."""
-        return ApprovalRetrySnapshot(tuple(dict(decision) for decision in self._decisions))
+        return ApprovalRetrySnapshot(
+            tuple(dict(decision) for decision in self._decisions), self._guidance_turn, tuple(self._guidance_refs)
+        )
 
     def restore_retry_state(self, snapshot: ApprovalRetrySnapshot) -> None:
         """Drop failed-attempt decisions while preserving the prior baseline."""
         self._decisions = [dict(decision) for decision in snapshot.decisions]
+        if self._guidance_turn == snapshot.guidance_turn:
+            self._guidance_refs[:] = snapshot.guidance_refs
 
     def reset(self) -> None:
         """Clear per-run state."""

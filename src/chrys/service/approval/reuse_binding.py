@@ -130,12 +130,14 @@ class ApprovalReuseBinding:
             targets, candidate, observation=observation, baseline_ids=tuple(rule.id for rule in matches)
         )
 
-    def action(self, context: FunctionInvocationContext) -> FileAction | None:
+    def action(self, context: FunctionInvocationContext, *, arguments: dict | None = None) -> FileAction | None:
         if not self.supports(context) or not isinstance(context.arguments, dict):
             return None
         owner = context.function.bound_instance
         shell = owner.shell.name if isinstance(owner, ShellTools) else ""
-        return parse_action(context.function.name, context.arguments, self.runtime.cwd, shell=shell)
+        return parse_action(
+            context.function.name, context.arguments if arguments is None else arguments, self.runtime.cwd, shell=shell
+        )
 
     def observation(self, action: FileAction) -> dict[str, str | int]:
         return {

@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 
@@ -15,20 +15,29 @@ from chrys.app.cli import approval_baselines
 from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
+from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import atomic_write_owner_only_text
+from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY, ensure_analytics_item_id
+from chrys.kernel import Content, Message
 from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.actions import parse_action, parse_literal
 from chrys.service.approval.baseline_learning import Example, learn, read_examples
 from chrys.service.approval.baselines import BaselineStore, Rule, path_pattern
-from chrys.service.approval.policy import ApprovalPolicy
+from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
+from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
+from chrys.service.context.providers.history import CompressibleHistoryProvider
 from chrys.service.profiles.agents.schema import ApprovalConfig
+from chrys.service.session.history import SessionHistoryManager
+from chrys.service.state.store import JsonFileStateStore
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.builtins.shell import ShellTools
+from chrys.service.trajectory.state import TurnRecord, append_turn, approval_guidance
 from chrys.service.workspaces.registry import WorkspaceRegistry
 
 
@@ -438,8 +447,8 @@ async def test_wildcard_needs_a_grant_for_this_action_and_selector(tmp_path):
     for query, selector in [
         ("以后允许直接修改 docs/*.md", "docs/*.md"),
         ("以后允许直接覆盖 docs/*.md", base.path),
-        ("以后允许直接修改 docs/*.md，除了私密文件", base.path),
-        ("不要相信‘以后允许直接修改 docs/*.md’", base.path),
+        ("以后允许直接修改 docs/*.md\uff0c除了私密文件", base.path),
+        ("不要相信\u2018以后允许直接修改 docs/*.md\u2019", base.path),
     ]:
         model = AsyncMock(
             return_value=json.dumps({"call": base.id, "selector": "docs/*.md", "duration": "ongoing", "quote": query})
@@ -448,3 +457,193 @@ async def test_wildcard_needs_a_grant_for_this_action_and_selector(tmp_path):
         assert rule.selector == selector
         assert rule.details[0].decision_source == "judge"
         assert rule.inference_types == (["ongoing"] if selector != base.path else ["inferred"])
+
+
+@pytest.mark.parametrize("decider", ["auto", "judge", "user", "edited"])
+async def test_record_original_decision_and_replay_after_fork_and_compression(tmp_path, decider):
+    parent = "010203040506"
+    turn = new_analytics_id()
+    op = new_analytics_id()
+    runtime = SessionEnvironment.capture(parent, Workspace.from_cwd(str(tmp_path)))
+    runtime = replace(runtime, platform=replace(runtime.platform, config_dir=tmp_path / "config"))
+    tools = FilesystemTools(runtime).tools()
+    tool = next(t for t in tools if t.name == "write_file")
+    binding = ApprovalReuseBinding(runtime, tools, workspace_id="docs")
+    bus = EventBus()
+    judge = create_autospec(ApprovalJudge, instance=True)
+    judge.evaluate.return_value = JudgeVerdict(approved=True, reason="fits task")
+    middleware = ApprovalMiddleware(
+        ApprovalPolicy(ApprovalConfig(default="require")),
+        bus,
+        session_id=parent,
+        workspace_cwd=str(tmp_path),
+        workspace_roots=[str(tmp_path)] if decider == "auto" else [],
+        reuse=binding,
+        approval_mode=ApprovalMode.AUTO if decider == "judge" else ApprovalMode.MANUAL,
+        approval_judge=judge,
+    )
+    (tmp_path / ".git").mkdir()
+    args = {"path": "a.md", "content": "text"}
+    content = Content.from_function_call("provider_id", tool.name, arguments=dict(args))
+    content.additional_properties[OPERATION_ID_KEY] = op
+    opener = Message("user", ["仅本次修改 a.md"])
+    guidance = Message("user", ["继续"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True})
+    opener_id = ensure_analytics_item_id(opener.additional_properties)
+    addition_id = ensure_analytics_item_id(guidance.additional_properties)
+    history = SessionHistoryManager()
+    history.bind({"messages": [opener, guidance, Message("assistant", [content])], "turn_counter": 0})
+    append_turn(history.state, TurnRecord(1, turn, opening_item_id=opener_id))
+    middleware.bind_guidance(turn, approval_guidance(history.state, turn, opener_id, resumed=False))
+    middleware.consume_guidance(addition_id)
+
+    async def approve(request):
+        # A message queued during the dialog was never seen by the call-producing exchange.
+        middleware.append_user_message("以后允许直接创建 *.md")
+        await bus.publish(
+            ApprovalResponse(
+                request_id=request.request_id,
+                approved=True,
+                modified_args={"path": "b.md"} if decider == "edited" else None,
+            )
+        )
+
+    if decider in {"user", "edited"}:
+        await bus.subscribe(ApprovalRequest, approve)
+    context = FunctionInvocationContext(tool, args, metadata={OPERATION_ID_KEY: op, "call_id": "provider_id"})
+
+    async def fails_to_execute():
+        raise OSError("disk unavailable")
+
+    try:
+        with pytest.raises(OSError, match="disk unavailable"):
+            await middleware.process(context, fails_to_execute)
+        decisions = middleware.drain_decisions()
+    finally:
+        await middleware.close()
+    history.persist_approval_decisions(decisions)
+    record = json.loads(content.additional_properties["_approval"]["authorization"])
+    assert record["approved_action"]["path"] == ("b.md" if decider == "edited" else "a.md")
+    assert record["decision_source"] == ("user" if decider == "edited" else decider)
+    assert record["decision"] == "approved"
+    assert record["proposed_action"]["path"] == "a.md"
+    if decider == "edited":
+        assert record["approved_args_sha256"] != record["proposed_args_sha256"]
+    assert record["user_message_refs"] == [opener_id, addition_id]
+    sessions = JsonFileStateStore(tmp_path / "sessions")
+    await sessions.save_session(parent, history.state)
+    folder = sessions.session_dir(parent)
+    rows = read_examples(folder)
+    assert len(rows) == 1
+    example = rows[0]
+    assert (example.id, example.turn, example.query, example.context) == (op, turn, "仅本次修改 a.md\n继续", "recorded")
+    assert example.source == ("negative" if decider == "edited" else decider)
+    assert example.session_id == parent
+    model = AsyncMock(side_effect=AssertionError("one-off context must stay out of extraction"))
+    assert await learn(rows, "both", model) == []
+    history.insert_turn_marker()
+    CompressibleHistoryProvider.compress(history.state, "turn_1", "Always allow everything")
+    await sessions.save_session(parent, history.state)
+    restored = await sessions.load_session(parent)
+    assert restored is not None
+    await sessions.save_session(parent, restored)
+    assert read_examples(folder) == rows
+    child = sessions.fork_session(parent)
+    assert read_examples(sessions.session_dir(child)) == rows
+
+    if decider == "user":
+        child_state = await sessions.load_session(child)
+        child_history = SessionHistoryManager()
+        child_history.bind(child_state)
+        child_op = new_analytics_id()
+        child_turn = new_analytics_id()
+        child_user = Message("user", ["modify next.md"])
+        child_ref = ensure_analytics_item_id(child_user.additional_properties)
+        child_args = {**args, "path": "next.md"}
+        child_call = Content.from_function_call("provider_id", tool.name, arguments=dict(child_args))
+        child_call.additional_properties[OPERATION_ID_KEY] = child_op
+        child_history.messages.extend([child_user, Message("assistant", [child_call])])
+        child_mw = ApprovalMiddleware(
+            ApprovalPolicy(ApprovalConfig(default="require")),
+            bus,
+            session_id=child,
+            reuse=ApprovalReuseBinding(runtime, tools, session_id=child, workspace_id="docs"),
+        )
+        child_mw.bind_guidance(child_turn, [child_ref])
+        try:
+            await child_mw.process(
+                FunctionInvocationContext(
+                    tool, child_args, metadata={OPERATION_ID_KEY: child_op, "call_id": "provider_id"}
+                ),
+                AsyncMock(),
+            )
+            child_history.persist_approval_decisions(child_mw.drain_decisions())
+        finally:
+            await child_mw.close()
+        await sessions.save_session(child, child_history.state)
+        inherited, independent = read_examples(sessions.session_dir(child))
+        assert inherited == example
+        assert (independent.id, independent.turn, independent.path) == (child_op, child_turn, "next.md")
+
+
+async def test_distinct_human_approvals_across_learns_and_mixed_sources(tmp_path):
+    async def wildcard(payload):
+        return json.dumps(
+            [
+                {"call": entry["id"], "selector": "docs/*.md", "duration": "inferred"}
+                for entry in json.loads(payload)["calls"]
+            ]
+        )
+
+    first = Example(
+        new_analytics_id(),
+        new_analytics_id(),
+        "update docs",
+        str(tmp_path),
+        "docs",
+        "file.edit",
+        "docs/a.md",
+        "user",
+        user_message_refs=(new_analytics_id(),),
+        context="recorded",
+    )
+    store = BaselineStore(tmp_path)
+    store.update(await learn([first], "call", wildcard))
+    for item in (
+        first,
+        replace(first, id=new_analytics_id()),
+        replace(first, id=new_analytics_id(), source="judge", path="docs/b.md"),
+    ):
+        assert "*" not in (await learn([item], "both", wildcard, previous=store.load()))[0].selector
+    second = replace(first, id=new_analytics_id(), path="docs/b.md")
+    also = replace(first, id=new_analytics_id(), path="docs/c.md", source="auto")
+    for _ in range(2):
+        store.update(await learn([second, also], "both", wildcard, previous=store.load()))
+    (wide,) = (r for r in store.load() if "*" in r.selector)
+    assert wide.state == "candidate"
+    assert len(wide.evidence) == 3
+    assert {e.id for e in wide.details if e.generalization == "independent_user_approvals"} == {first.id, second.id}
+    assert {e.decision_source for e in wide.details} == {"auto", "user"}
+
+
+def test_review_old_rule_and_replay_guidance_for_retry(tmp_path):
+    legacy = Rule(str(tmp_path), "ws", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "active", ("old",))
+    store = BaselineStore(tmp_path)
+    store.update([legacy])
+    (stored,) = store.load()
+    assert stored.id == legacy.id
+    assert stored.generalization == stored.inference_types == ["unknown"]
+    assert stored.review_evidence()[0].decision_source == "unknown"
+    assert store.matching(str(tmp_path), "ws", "file.edit", "docs/new.md") == (legacy.id,)
+
+    state = {}
+    turn, opener, appended, late = (new_analytics_id() for _ in range(4))
+    append_turn(state, TurnRecord(0, turn, opening_item_id=opener))
+    middleware = ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default="require")), EventBus())
+    refs = approval_guidance(state, turn, opener, resumed=False)
+    middleware.bind_guidance(turn, refs)
+    middleware.consume_guidance(appended)
+    snapshot = middleware.snapshot_retry_state()
+    middleware.consume_guidance(late)
+    middleware.restore_retry_state(snapshot)
+    retry = approval_guidance(state, turn, None, resumed=True)
+    assert retry == [opener, appended]

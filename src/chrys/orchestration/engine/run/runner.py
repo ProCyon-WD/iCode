@@ -39,6 +39,7 @@ from chrys.service.trajectory.preparation import PreparationOutcome, Preparation
 from chrys.service.trajectory.state import (
     TurnRecord,
     append_turn,
+    approval_guidance,
     confirm_resumed_turn,
     legacy_turn_records,
     turn_records,
@@ -542,8 +543,8 @@ class TurnRunner:
         history_state = self._current.require_loaded().bindings.backend.history_state
         self._opening_item_id = new_analytics_id() if has_opening_input else None
         pass_id = new_analytics_id()
+        resumed = _resumed_turn(history_state, turn_number=self._session.turn_number) if is_retry else None
         if is_retry:
-            resumed = _resumed_turn(history_state, turn_number=self._session.turn_number)
             if resumed is None:
                 # Nothing the retry could be resuming: it opens a turn of its own,
                 # registered like a fresh pass so its identity outlives the pass.
@@ -600,7 +601,11 @@ class TurnRunner:
                     model_profile_fingerprint=self._current.manifest.model_profile_fingerprint,
                 )
             )
-        self._current.require_loaded().bindings.trajectory_context = context
+        bindings = self._current.require_loaded().bindings
+        bindings.approval.bind_guidance(
+            turn_id, approval_guidance(history_state, turn_id, self._opening_item_id, resumed=resumed is not None)
+        )
+        bindings.trajectory_context = context
         self._current.require_loaded().bindings.inputs.set_opening_item_id(self._opening_item_id)
         return turn_id, turn_number, user_message_id
 
