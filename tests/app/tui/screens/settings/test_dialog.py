@@ -363,6 +363,11 @@ async def test_dangerous_bool_confirms_when_enabling_and_reverts_when_declined()
             ],
         ),
         (
+            "approval.baseline_learn_every",
+            "safety",
+            [("3", 3, None, "3"), ("0", 0, None, "0")],
+        ),
+        (
             "approval.timeout_seconds",
             "safety",
             [

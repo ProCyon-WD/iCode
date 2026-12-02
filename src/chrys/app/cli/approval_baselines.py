@@ -18,9 +18,8 @@ from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
 from chrys.foundation.util.session_ids import normalized_session_id, session_short_id
 from chrys.orchestration.startup import bootstrap_runtime
-from chrys.service.approval.baseline_learning import PROMPT, learn, read_examples
 from chrys.service.approval.baselines import BaselineStore
-from chrys.service.workspaces.registry import WorkspaceRegistry
+from chrys.service.approval.session_learning import learn_examples, saved_examples
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -48,10 +47,6 @@ def _scope_session_id(config_dir: Path, selector: str) -> str:
 
 
 async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespace) -> int:
-    from chrys.kernel import Message
-    from chrys.service.llm.clients import scoped_client
-    from chrys.service.llm.one_shot import get_final_response
-    from chrys.service.profiles.models.options import effective_chat_options
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
     registry = ModelProfileRegistry()
@@ -60,34 +55,15 @@ async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespac
     if profile is None:
         raise ValueError("Unknown iCode model profile ID")
     folder, selected = _saved_session(config_dir, args.session)
-    examples = read_examples(
-        folder, selected=selected, registry=WorkspaceRegistry(config_dir / "workspaces.json").snapshot()
-    )
-    if missing := sum(e.context == "missing" for e in examples):
-        sys.stdout.write(f"Skipped {missing} approval record(s) with unavailable original user guidance.\n")
-    if not examples:
+    examples = await asyncio.to_thread(saved_examples, config_dir, folder, selected)
+    result = await learn_examples(examples, store, profile, args.anchors)
+    if result.missing:
+        sys.stdout.write(f"Skipped {result.missing} approval record(s) with unavailable original user guidance.\n")
+    if not result.examples:
         sys.stdout.write("No supported approval evidence in this session.\n")
         return 0
-    async with scoped_client(profile) as client:
-
-        async def extract(payload: str) -> str:
-            response = await get_final_response(
-                client,
-                [Message("system", [PROMPT]), Message("user", [payload])],
-                stream=profile.stream,
-                options=effective_chat_options(profile),
-                timeout=profile.http_read_timeout,
-            )
-            return response.text or ""
-
-        rules = await learn(examples, args.anchors, extract, previous=store.load())
-    negatives = [x for x in examples if x.source == "negative" and x.context != "missing"]
-    conflicts = tuple((x.root, x.workspace, x.operation, x.path) for x in negatives if not x.session_only)
-    withdrawals = tuple(x.session_withdrawal() for x in negatives if x.session_only)
-    if rules or negatives:
-        store.update(rules, conflicts=conflicts, session_withdrawals=withdrawals)
     sys.stdout.write(
-        f"Validated {len(rules)} baseline suggestion(s); use 'approval baseline list' to inspect current states.\n"
+        f"Validated {result.suggestions} baseline suggestion(s); use 'approval baseline list' to inspect current states.\n"
     )
     return 0
 

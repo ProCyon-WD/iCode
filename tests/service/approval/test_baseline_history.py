@@ -361,3 +361,68 @@ async def test_missing_reference_and_future_record_version_do_not_learn_from_sum
     approval["authorization"] = json.dumps({**record, "schema_version": 99})
     _save(folder, history)
     assert read_examples(folder) == []
+
+
+async def test_automatic_learning_snapshots_each_trigger_and_keeps_candidates_inert(session, tmp_path):
+    import asyncio
+
+    from chrys.service.approval.auto_learning import AutoBaselineLearner
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, history, model = session
+    learner = AutoBaselineLearner()
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    started, release = asyncio.Event(), asyncio.Event()
+    inputs = []
+
+    async def suggest(_client, messages, **kwargs):
+        calls = json.loads(messages[-1].text)["calls"]
+        inputs.append([call["path"] for call in calls])
+        started.set()
+        await release.wait()
+        return SimpleNamespace(
+            text=json.dumps([{"call": call["id"], "selector": call["path"], "duration": "inferred"} for call in calls])
+        )
+
+    model.side_effect = suggest
+    history.messages.append(Message("user", ["update the files"]))
+    _save(folder, history)
+    await learner.submit(config, folder, _SESSION, profile)
+    await learner.drain()
+    model.assert_not_awaited()
+
+    history.messages.append(_call(tmp_path, "a.md", "op1", "user_approved"))
+    _save(folder, history)
+    await learner.submit(config, folder, _SESSION, profile)
+    await asyncio.wait_for(started.wait(), timeout=5)
+    history.messages.append(_call(tmp_path, "b.md", "op2", "user_approved"))
+    _save(folder, history)
+    second = asyncio.create_task(learner.submit(config, folder, _SESSION, profile))
+    await asyncio.sleep(0)
+    assert not second.done()
+    release.set()
+    await second
+    await learner.drain()
+    assert inputs[0] == ["a.md"]
+    assert "b.md" in [path for batch in inputs[1:] for path in batch]
+    assert {(r.selector, r.state) for r in BaselineStore(config).load()} == {
+        ("a.md", "candidate"),
+        ("b.md", "candidate"),
+    }
+
+
+async def test_saved_learning_count_survives_resume_resets_on_fork_and_rolls_back_on_cancel():
+    import asyncio
+
+    from chrys.service.approval.auto_learning import save_counted_reply
+    from chrys.service.state.serializers import deserialize_state
+
+    state = {}
+    save = AsyncMock(return_value=True)
+    assert await save_counted_reply(state, _SESSION, 2, save) == (True, False)
+    resumed = deserialize_state(serialize_state(state))
+    with pytest.raises(asyncio.CancelledError):
+        await save_counted_reply(resumed, _SESSION, 2, AsyncMock(side_effect=asyncio.CancelledError()))
+    assert await save_counted_reply(resumed, _SESSION, 2, save) == (True, True)
+    fork = deserialize_state(serialize_state(state))
+    assert await save_counted_reply(fork, "123456789abc", 2, save) == (True, False)

@@ -167,6 +167,17 @@ Without a timeout, a request waits until you approve or decline it, it is cancel
 
 The main agent checks active baselines after native fast paths and remembered grants, before requesting a model or human decision. Each user-owned rule matches the physical working directory, workspace identity, operation and full relative file path. A selector can name one file or direct children such as `docs/*.md`. The initial store is empty.
 
+To learn automatically after every main-agent reply, add this to your user settings:
+
+```yaml
+approval:
+  baseline_learn_every: 1
+```
+
+The default is `0` (manual learning only). Set it to `3` to learn after the third, sixth and ninth successfully saved replies in each session. Resuming a session continues its count. A new session starts at zero. Tool calls and interrupted runs do not count. Run `/reload` after editing the file in the TUI, or change the interval under **Safety → Approval** in Settings.
+
+At each interval iCode reads the saved session so far, then extracts candidates in the background with the current model profile and both anchors. If a previous extraction is still running at the next interval, that interval waits for it. New rules still require manual activation.
+
 Extract preferences using a saved session ID and a configured iCode model profile ID:
 
 ```sh
