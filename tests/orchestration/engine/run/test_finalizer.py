@@ -734,7 +734,7 @@ async def test_baseline_learning_only_counts_saved_successes(tmp_path, interval,
     host = _Host([])
     host._history.state = {}
     profile = ModelProfile(id="mock", name="Mock", provider="mock")
-    host.current.manifest = make_manifest(active_profile=profile)
+    install_loaded_agent(host, active_profile=profile)
     host._persistence.state_store = SimpleNamespace(session_dir=lambda _: tmp_path)
     submit = AsyncMock()
     host._turn_state.baseline_learner.submit = submit
